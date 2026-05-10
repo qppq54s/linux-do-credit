@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux.do Credit Display
 // @namespace    http://tampermonkey.net/
-// @version      3.1
+// @version      3.2
 // @description  显示 linux.do 今日积分变化；如果 Safari 取不到积分，可先去 credit.linux.do 同步一次；每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
@@ -577,6 +577,58 @@
 
         let isLoading = false;
         let currentBaseScore = baseScore;
+        const mobile = isMobile();
+
+        // tooltip 状态（移动端单击切换需要跨调用复用）
+        const tooltipState = { el: null, arrow: null, visible: false };
+
+        const showTooltip = () => {
+            const { el: tooltip, arrow } = tooltipState;
+            if (!tooltip) return;
+            tooltip.style.transform = "translateX(-50%) translateY(-2px)";
+            arrow.style.transform = "translateX(-50%)";
+            tooltip.style.opacity = "1";
+            tooltipState.visible = true;
+            // 防越界（移动端容器贴边时 tooltip 可能溢出视口）
+            requestAnimationFrame(() => {
+                const rect = tooltip.getBoundingClientRect();
+                const margin = 4;
+                let xOffset = 0;
+                if (rect.right > window.innerWidth - margin) {
+                    xOffset = -(rect.right - (window.innerWidth - margin));
+                } else if (rect.left < margin) {
+                    xOffset = margin - rect.left;
+                }
+                if (xOffset !== 0) {
+                    tooltip.style.transform = `translateX(calc(-50% + ${xOffset}px)) translateY(-2px)`;
+                    arrow.style.transform = `translateX(calc(-50% - ${xOffset}px))`;
+                }
+            });
+        };
+
+        const hideTooltip = () => {
+            const { el: tooltip, arrow } = tooltipState;
+            if (!tooltip) return;
+            tooltip.style.opacity = "0";
+            tooltip.style.transform = "translateX(-50%) translateY(0)";
+            arrow.style.transform = "translateX(-50%)";
+            tooltipState.visible = false;
+        };
+
+        const toggleTooltip = () => {
+            if (tooltipState.visible) hideTooltip();
+            else showTooltip();
+        };
+
+        // 移动端：点容器外关闭 tooltip
+        const onDocTouch = (e) => {
+            if (!tooltipState.visible) return;
+            if (container.contains(e.target)) return;
+            hideTooltip();
+        };
+        if (mobile) {
+            document.addEventListener("touchstart", onDocTouch, { passive: true });
+        }
 
         // 更新显示
         const updateDisplay = (currentScore) => {
@@ -591,6 +643,20 @@
             span.textContent = `${sign}${diff}`;
             container.appendChild(span);
             container.removeAttribute("title");
+
+            // 移动端：在数字旁追加 ↻ 刷新按钮（替代单击刷新；单击改为切换 tooltip）
+            if (mobile) {
+                const refreshBtn = document.createElement("span");
+                refreshBtn.textContent = " \u21BB";
+                refreshBtn.title = "重新获取";
+                refreshBtn.style.cssText =
+                    "cursor: pointer; font-size: 16px; margin-left: 6px; color: #3b82f6; user-select: none;";
+                refreshBtn.onclick = (e) => {
+                    e.stopPropagation();
+                    doFetch();
+                };
+                container.appendChild(refreshBtn);
+            }
 
             const tooltip = document.createElement("div");
             tooltip.style.cssText = `
@@ -630,14 +696,20 @@
             tooltip.appendChild(arrow);
             container.appendChild(tooltip);
 
-            container.onmouseenter = () => {
-                tooltip.style.opacity = "1";
-                tooltip.style.transform = "translateX(-50%) translateY(-2px)";
-            };
-            container.onmouseleave = () => {
-                tooltip.style.opacity = "0";
-                tooltip.style.transform = "translateX(-50%) translateY(0)";
-            };
+            tooltipState.el = tooltip;
+            tooltipState.arrow = arrow;
+            tooltipState.visible = false;
+
+            if (!mobile) {
+                container.onmouseenter = () => {
+                    tooltip.style.opacity = "1";
+                    tooltip.style.transform = "translateX(-50%) translateY(-2px)";
+                };
+                container.onmouseleave = () => {
+                    tooltip.style.opacity = "0";
+                    tooltip.style.transform = "translateX(-50%) translateY(0)";
+                };
+            }
         };
 
         // 获取当前积分
@@ -720,13 +792,17 @@
 
         let clickTimeout = null;
 
-        // 点击刷新（排除拖拽）
+        // 点击：桌面端刷新；移动端切换 tooltip 显隐（排除拖拽）
         container.onclick = (e) => {
             if (container._hasMoved()) return;
             if (e.target.tagName === "A") return;
             if (clickTimeout) clearTimeout(clickTimeout);
             clickTimeout = setTimeout(() => {
-                doFetch();
+                if (mobile) {
+                    toggleTooltip();
+                } else {
+                    doFetch();
+                }
                 clickTimeout = null;
             }, DELAYS.CLICK_DEBOUNCE);
         };
@@ -757,6 +833,7 @@
         return () => {
             if (clickTimeout) clearTimeout(clickTimeout);
             clearInterval(intervalId);
+            if (mobile) document.removeEventListener("touchstart", onDocTouch);
             if (container.parentNode) container.parentNode.removeChild(container);
         };
     }
