@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.6
+// @version      3.10
 // @description  显示 linux.do 今日积分变化；每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
@@ -176,10 +176,7 @@
     );
   }
 
-  function createAuthRequiredError(
-    code = "AUTH_REQUIRED",
-    message = "未登录或无权限",
-  ) {
+  function createAuthRequiredError(code, message = "未登录或无权限") {
     const authError = new Error(message);
     authError.code = code;
     return authError;
@@ -209,7 +206,9 @@
         if (score !== null) return score;
       }
     }
-    throw new Error("未找到积分记录");
+    const noRecordError = new Error("未找到积分记录");
+    noRecordError.code = "NO_CREDIT_RECORD";
+    throw noRecordError;
   }
 
   // 构建 API 请求体
@@ -254,7 +253,10 @@
   function fetchBaseScoreDirectly() {
     return fetch(TRANSACTIONS_API, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
       body: buildRequestBody(),
       credentials: "same-origin",
     }).then(async (response) => {
@@ -334,7 +336,12 @@
       })
       .catch((e) => {
         console.warn("[LDC] credit.linux.do 上获取积分失败:", e);
-        showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true);
+        showCreditPageToast(
+          e.code === "NO_CREDIT_RECORD"
+            ? "❌ 近一周没有积分交易记录，暂无法同步基准"
+            : "❌ 同步失败，请确认已经登录后再试",
+          true,
+        );
       });
   }
 
@@ -384,6 +391,33 @@
     });
   }
 
+  // 通过同域 JSON 接口获取当前积分（不依赖 gamification 插件前端资源）。
+  // 注意：插件路由不接受 /leaderboard.json 后缀（404），需模仿 Discourse 前端
+  // 用 XHR 头请求 /leaderboard 本体，让后端的 check_xhr 走 JSON 分支
+  async function fetchScoreViaJSON() {
+    const res = await fetch(LEADERBOARD_URL, {
+      headers: {
+        Accept: "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      credentials: "same-origin",
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw createAuthRequiredError("LINUX_DO_AUTH_REQUIRED");
+    }
+    if (res.status !== 200) {
+      // 202 = 排名缓存重建中，按瞬时错误处理，由调用方回退 DOM 方式
+      throw new Error(`排行榜接口响应异常: ${res.status}`);
+    }
+    // 拿到 HTML（未登录重定向、Cloudflare 挑战页等）时 json() 会抛错，同样由调用方回退
+    const data = await res.json();
+    const score = data?.personal?.user?.total_score;
+    if (typeof score !== "number") {
+      throw new Error("排行榜数据中没有当前用户积分");
+    }
+    return score;
+  }
+
   // 通过隐藏 iframe 获取排行榜积分
   function fetchScoreViaIframe() {
     return new Promise((resolve, reject) => {
@@ -397,6 +431,7 @@
       const finish = (success, value) => {
         if (resolved) return;
         resolved = true;
+        clearTimeout(timeoutId);
         if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
         success ? resolve(value) : reject(value);
       };
@@ -426,7 +461,7 @@
       };
 
       iframe.onerror = () => finish(false, new Error("iframe 加载失败"));
-      setTimeout(
+      const timeoutId = setTimeout(
         () => finish(false, new Error("获取积分超时")),
         IFRAME_TIMEOUT,
       );
@@ -440,13 +475,28 @@
     container.id = "linux-do-credit";
     container.style.cssText = CONTAINER_STYLE;
 
-    // 恢复保存的位置
+    // 恢复保存的位置（视口可能比保存时小，挂载后约束回可视区域）
     const savedPos = GM_getValue(POSITION_KEY, null);
     if (savedPos) {
       container.style.right = "auto";
       container.style.bottom = "auto";
       container.style.left = savedPos.x + "px";
       container.style.top = savedPos.y + "px";
+      requestAnimationFrame(() => {
+        const rect = container.getBoundingClientRect();
+        const x = Math.max(
+          0,
+          Math.min(window.innerWidth - rect.width, savedPos.x),
+        );
+        const y = Math.max(
+          0,
+          Math.min(window.innerHeight - rect.height, savedPos.y),
+        );
+        if (x !== savedPos.x || y !== savedPos.y) {
+          container.style.left = x + "px";
+          container.style.top = y + "px";
+        }
+      });
     }
 
     // 拖拽状态
@@ -538,6 +588,20 @@
     return link;
   }
 
+  // 创建 ↻ 重试按钮
+  function createRetryButton(onRetry) {
+    const btn = document.createElement("span");
+    btn.textContent = " ↻";
+    btn.title = "重新获取";
+    btn.style.cssText =
+      "cursor: pointer; font-size: 16px; margin-left: 6px; color: #3b82f6; user-select: none;";
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      onRetry();
+    };
+    return btn;
+  }
+
   // 显示错误状态（带登录链接和重试按钮）
   function showErrorWithLogin(container, onRetry, error = null) {
     container.textContent = "";
@@ -568,17 +632,7 @@
     }
 
     if (onRetry) {
-      const btn = document.createElement("span");
-      btn.textContent = " \u21BB";
-      btn.title = "重新获取";
-      btn.style.cssText =
-        "cursor: pointer; font-size: 16px; margin-left: 6px; color: #3b82f6; user-select: none;";
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        GM_setValue(CURRENT_SCORE_KEY, null);
-        location.reload();
-      };
-      container.appendChild(btn);
+      container.appendChild(createRetryButton(onRetry));
     }
   }
 
@@ -606,6 +660,13 @@
 
     // tooltip 状态（移动端单击切换需要跨调用复用）
     const tooltipState = { el: null, arrow: null, visible: false };
+
+    // 容器内容被整体替换（加载/错误态）后，清掉对已脱离 DOM 的 tooltip 的引用
+    const resetTooltip = () => {
+      tooltipState.el = null;
+      tooltipState.arrow = null;
+      tooltipState.visible = false;
+    };
 
     const showTooltip = () => {
       const { el: tooltip, arrow } = tooltipState;
@@ -742,8 +803,15 @@
       if (wasTooltipVisible) showTooltip();
     };
 
-    // 获取当前积分
+    // 获取当前积分：优先 JSON 接口（不受站点前端资源故障影响）；
+    // 失败时回退 DOM 方式（排行榜页直接读，否则走隐藏 iframe）
     const fetchCurrentScore = async () => {
+      try {
+        return await fetchScoreViaJSON();
+      } catch (e) {
+        if (isAuthError(e)) throw e;
+        console.warn("[LDC] JSON 接口获取积分失败，回退 DOM 方式:", e);
+      }
       if (onLeaderboard) {
         const userEl = await waitForElement(document, SELECTORS.USER_SCORE);
         if (!userEl && isAuthRequiredPage(document)) {
@@ -756,20 +824,11 @@
 
     // 显示带重试按钮的警告
     const showWarning = (msg) => {
+      resetTooltip();
       container.textContent = "";
       container.style.color = "#333";
       container.appendChild(document.createTextNode(msg));
-      const btn = document.createElement("span");
-      btn.textContent = " \u21BB";
-      btn.title = "重新获取";
-      btn.style.cssText =
-        "cursor: pointer; font-size: 16px; margin-left: 6px; color: #3b82f6; user-select: none;";
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        GM_setValue(CURRENT_SCORE_KEY, null);
-        location.reload();
-      };
-      container.appendChild(btn);
+      container.appendChild(createRetryButton(doFetch));
     };
 
     // 获取积分并更新 UI
@@ -784,6 +843,7 @@
       } else {
         if (isLoading) return;
         isLoading = true;
+        resetTooltip();
         container.textContent = "获取中...";
         container.style.color = "#999";
       }
@@ -800,17 +860,27 @@
             currentBaseScore = cachedBase;
           }
         } catch (e) {
-          console.error("获取基础积分失败:", e);
-          // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
-          if (!background || isAuthError(e)) {
-            showErrorWithLogin(container, doFetch, e);
+          if (e.code === "NO_CREDIT_RECORD") {
+            // 近期无交易记录：以本次获取到的当前积分作为基准（今日从 +0 开始计）
+            currentBaseScore = null;
+          } else {
+            console.error("获取基础积分失败:", e);
+            // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
+            if (!background || isAuthError(e)) {
+              resetTooltip();
+              showErrorWithLogin(container, doFetch, e);
+            }
+            return;
           }
-          return;
         }
 
         try {
           const currentScore = await fetchCurrentScore();
           if (currentScore !== null) {
+            if (currentBaseScore === null) {
+              currentBaseScore = currentScore;
+              setCache(STORAGE_KEY, currentScore);
+            }
             setCache(CURRENT_SCORE_KEY, currentScore);
             updateDisplay(currentScore);
           } else if (!background) {
@@ -820,6 +890,7 @@
           console.error("获取当前积分失败:", e);
           // 鉴权错误即使在后台也浮现（提示去登录）；瞬时错误仅前台提示
           if (isAuthError(e)) {
+            resetTooltip();
             showErrorWithLogin(container, doFetch, e);
           } else if (!background) {
             showWarning("积分获取失败");
@@ -885,19 +956,18 @@
 
     // 初始显示：有缓存先展示，再按需在后台静默校正（stale-while-revalidate）
     const cachedCurrent = getCacheEntry(CURRENT_SCORE_KEY);
-    if (cachedCurrent !== null) {
-      updateDisplay(cachedCurrent.score);
-    }
-
-    if (cachedCurrent === null) {
-      // 无缓存：前台获取（显示“获取中...”）
+    if (cachedCurrent === null || currentBaseScore === null) {
+      // 无缓存或无基准：前台获取（显示“获取中...”）
       doFetch();
-    } else if (
-      onLeaderboard ||
-      Date.now() - (cachedCurrent.ts || 0) > CURRENT_SCORE_TTL
-    ) {
-      // 有缓存但可能已过期：后台静默刷新，避免一直显示旧值（常见为 +0）
-      doFetch({ background: true });
+    } else {
+      updateDisplay(cachedCurrent.score);
+      if (
+        onLeaderboard ||
+        Date.now() - (cachedCurrent.ts || 0) > CURRENT_SCORE_TTL
+      ) {
+        // 有缓存但可能已过期：后台静默刷新，避免一直显示旧值（常见为 +0）
+        doFetch({ background: true });
+      }
     }
 
     // 定时自动刷新（后台静默，避免每半小时闪现“获取中...”）
@@ -948,8 +1018,11 @@
       } catch (e) {
         console.error("获取积分失败:", e);
         if (currentInitId !== initCounter) return;
-        currentCleanup = showError(init, e);
-        return;
+        // 近期无交易记录时仍进入 UI，由首次获取到的当前积分充当基准
+        if (e.code !== "NO_CREDIT_RECORD") {
+          currentCleanup = showError(init, e);
+          return;
+        }
       }
     }
 
