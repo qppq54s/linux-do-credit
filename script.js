@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.10
+// @version      3.11
 // @description  显示 linux.do 今日积分变化；每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
@@ -206,9 +206,8 @@
         if (score !== null) return score;
       }
     }
-    const noRecordError = new Error("未找到积分记录");
-    noRecordError.code = "NO_CREDIT_RECORD";
-    throw noRecordError;
+    // 近期无交易记录：返回 null（非错误状态）
+    return null;
   }
 
   // 构建 API 请求体
@@ -326,22 +325,22 @@
   function initOnCreditPage() {
     fetchBaseScoreDirectly()
       .then((score) => {
-        setCache(STORAGE_KEY, score);
+        // 只缓存有效的积分值（与其他缓存逻辑保持一致）
+        if (score !== null) {
+          setCache(STORAGE_KEY, score);
+        }
         GM_setValue(CURRENT_SCORE_KEY, null);
         console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
         showCreditPageToast(
-          `✅ 今日积分起点已同步 (${score})，回到 linux.do 刷新后就能看`,
+          score === null
+            ? "✅ 近一周没有积分交易记录，将以当前积分作为基准"
+            : `✅ 今日积分起点已同步 (${score})，回到 linux.do 刷新后就能看`,
           false,
         );
       })
       .catch((e) => {
         console.warn("[LDC] credit.linux.do 上获取积分失败:", e);
-        showCreditPageToast(
-          e.code === "NO_CREDIT_RECORD"
-            ? "❌ 近一周没有积分交易记录，暂无法同步基准"
-            : "❌ 同步失败，请确认已经登录后再试",
-          true,
-        );
+        showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true);
       });
   }
 
@@ -475,14 +474,15 @@
     container.id = "linux-do-credit";
     container.style.cssText = CONTAINER_STYLE;
 
-    // 恢复保存的位置（视口可能比保存时小，挂载后约束回可视区域）
+    // 恢复保存的位置
     const savedPos = GM_getValue(POSITION_KEY, null);
     if (savedPos) {
       container.style.right = "auto";
       container.style.bottom = "auto";
       container.style.left = savedPos.x + "px";
       container.style.top = savedPos.y + "px";
-      requestAnimationFrame(() => {
+      // 延迟约束：需在 DOM 挂载后调用（createUI 中）
+      container._constrainPosition = () => {
         const rect = container.getBoundingClientRect();
         const x = Math.max(
           0,
@@ -495,14 +495,17 @@
         if (x !== savedPos.x || y !== savedPos.y) {
           container.style.left = x + "px";
           container.style.top = y + "px";
+          // 同步更新保存的位置，避免下次刷新重复约束
+          GM_setValue(POSITION_KEY, { x, y });
         }
-      });
+      };
     }
 
     // 拖拽状态
     let isDragging = false;
     let hasMoved = false;
     let startX, startY, initialX, initialY;
+    let cachedWidth, cachedHeight; // 缓存容器尺寸，避免拖拽时重复触发 reflow
 
     const onMove = (e) => {
       if (!isDragging) return;
@@ -512,14 +515,14 @@
       if (Math.abs(dx) > 5 || Math.abs(dy) > 5) hasMoved = true;
       if (hasMoved) {
         e.preventDefault();
-        const rect = container.getBoundingClientRect();
+        // 使用缓存的尺寸而非重复调用 getBoundingClientRect()
         const newX = Math.max(
           0,
-          Math.min(window.innerWidth - rect.width, initialX + dx),
+          Math.min(window.innerWidth - cachedWidth, initialX + dx),
         );
         const newY = Math.max(
           0,
-          Math.min(window.innerHeight - rect.height, initialY + dy),
+          Math.min(window.innerHeight - cachedHeight, initialY + dy),
         );
         container.style.right = "auto";
         container.style.bottom = "auto";
@@ -551,6 +554,9 @@
       const rect = container.getBoundingClientRect();
       initialX = rect.left;
       initialY = rect.top;
+      // 在拖拽开始时缓存容器尺寸
+      cachedWidth = rect.width;
+      cachedHeight = rect.height;
       container.style.transition = "none";
       document.addEventListener("mousemove", onMove);
       document.addEventListener("touchmove", onMove, { passive: false });
@@ -653,6 +659,9 @@
   function createUI(baseScore, onLeaderboard) {
     const container = createContainer();
     document.body.appendChild(container);
+
+    // 挂载后约束保存的位置回可视区域（视口可能比保存时小）
+    container._constrainPosition?.();
 
     let isLoading = false;
     let currentBaseScore = baseScore;
@@ -854,29 +863,28 @@
           const cachedBase = getCache(STORAGE_KEY);
           if (cachedBase === null) {
             currentBaseScore = await fetchBaseScore();
-            setCache(STORAGE_KEY, currentBaseScore);
+            // null 表示近期无交易记录，以当前积分作为基准
+            if (currentBaseScore !== null) {
+              setCache(STORAGE_KEY, currentBaseScore);
+            }
             GM_setValue(CURRENT_SCORE_KEY, null);
           } else {
             currentBaseScore = cachedBase;
           }
         } catch (e) {
-          if (e.code === "NO_CREDIT_RECORD") {
-            // 近期无交易记录：以本次获取到的当前积分作为基准（今日从 +0 开始计）
-            currentBaseScore = null;
-          } else {
-            console.error("获取基础积分失败:", e);
-            // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
-            if (!background || isAuthError(e)) {
-              resetTooltip();
-              showErrorWithLogin(container, doFetch, e);
-            }
-            return;
+          console.error("获取基础积分失败:", e);
+          // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
+          if (!background || isAuthError(e)) {
+            resetTooltip();
+            showErrorWithLogin(container, doFetch, e);
           }
+          return;
         }
 
         try {
           const currentScore = await fetchCurrentScore();
           if (currentScore !== null) {
+            // 首次获取且无基准时，以当前积分作为基准（今日从 +0 开始计）
             if (currentBaseScore === null) {
               currentBaseScore = currentScore;
               setCache(STORAGE_KEY, currentScore);
@@ -1014,15 +1022,15 @@
     if (baseScore === null) {
       try {
         baseScore = await fetchBaseScore();
-        setCache(STORAGE_KEY, baseScore);
+        // null 表示近期无交易记录，以当前积分作为基准（继续进入 UI）
+        if (baseScore !== null) {
+          setCache(STORAGE_KEY, baseScore);
+        }
       } catch (e) {
         console.error("获取积分失败:", e);
         if (currentInitId !== initCounter) return;
-        // 近期无交易记录时仍进入 UI，由首次获取到的当前积分充当基准
-        if (e.code !== "NO_CREDIT_RECORD") {
-          currentCleanup = showError(init, e);
-          return;
-        }
+        currentCleanup = showError(init, e);
+        return;
       }
     }
 
