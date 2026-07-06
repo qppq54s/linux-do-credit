@@ -2,13 +2,14 @@
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
 // @version      3.11
-// @description  显示 linux.do 今日积分变化；每半小时自动刷新，双击清除缓存
+// @description  显示 linux.do 今日积分变化；LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
 // @match        https://credit.linux.do/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_addValueChangeListener
 // @connect      credit.linux.do
 // @noframes
 // @downloadURL https://update.greasyfork.org/scripts/565119/LINUX%20DO%20Credit%20%E4%BB%8A%E5%A4%A9%E7%A7%AF%E5%88%86%EF%BC%88%E9%9D%9E%E5%AE%98%E6%96%B9%E7%89%88%E6%9C%AC%EF%BC%89.user.js
@@ -23,11 +24,13 @@
   // API 和页面配置
   const TRANSACTIONS_API = "https://credit.linux.do/api/v1/order/transactions";
   const LEADERBOARD_URL = "https://linux.do/leaderboard";
+  const CREDIT_HOME_URL = "https://credit.linux.do/";
 
   // 缓存 key
   const STORAGE_KEY = "linux_do_credit_cache";
   const CURRENT_SCORE_KEY = "linux_do_current_score_cache";
   const POSITION_KEY = "linux_do_credit_position";
+  const SYNC_SIGNAL_KEY = "linux_do_credit_sync_signal";
 
   // 请求配置
   const PAGE_SIZE = 20;
@@ -136,23 +139,21 @@
     return match ? parseNumberText(match[1]) : null;
   }
 
+  function getTodayKey() {
+    return new Date().toDateString();
+  }
+
   // 通用缓存读取（当天有效），返回完整记录 { score, date, ts } 或 null
   function getCacheEntry(key) {
     const cache = GM_getValue(key, null);
-    return cache && cache.date === new Date().toDateString() ? cache : null;
-  }
-
-  // 通用缓存读取（当天有效），仅返回积分值
-  function getCache(key) {
-    const entry = getCacheEntry(key);
-    return entry ? entry.score : null;
+    return cache && cache.date === getTodayKey() ? cache : null;
   }
 
   // 通用缓存写入（记录写入时间，用于过期判断）
   function setCache(key, score) {
     GM_setValue(key, {
       score,
-      date: new Date().toDateString(),
+      date: getTodayKey(),
       ts: Date.now(),
     });
   }
@@ -272,6 +273,32 @@
     return location.hostname === "credit.linux.do";
   }
 
+  function notifyCreditSyncComplete(score) {
+    GM_setValue(SYNC_SIGNAL_KEY, {
+      date: getTodayKey(),
+      score,
+      ts: Date.now(),
+    });
+  }
+
+  function registerCreditSyncListener() {
+    if (typeof GM_addValueChangeListener !== "function") return;
+
+    const currentSignal = GM_getValue(SYNC_SIGNAL_KEY, null);
+    let lastSignalTs = currentSignal?.ts || 0;
+
+    GM_addValueChangeListener(SYNC_SIGNAL_KEY, (_name, _oldValue, newValue) => {
+      if (!newValue || newValue.date !== getTodayKey()) return;
+      const signalTs = newValue.ts || Date.now();
+      if (signalTs <= lastSignalTs) return;
+      lastSignalTs = signalTs;
+
+      setTimeout(() => {
+        location.reload();
+      }, 300);
+    });
+  }
+
   // Safari / iOS WebKit 更容易遇到跨站 cookie 限制
   function hasWebKitCrossSiteCookieLimit() {
     const ua = navigator.userAgent;
@@ -325,16 +352,15 @@
   function initOnCreditPage() {
     fetchBaseScoreDirectly()
       .then((score) => {
-        // 只缓存有效的积分值（与其他缓存逻辑保持一致）
-        if (score !== null) {
-          setCache(STORAGE_KEY, score);
-        }
+        // score 为 null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
+        setCache(STORAGE_KEY, score);
         GM_setValue(CURRENT_SCORE_KEY, null);
+        notifyCreditSyncComplete(score);
         console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
         showCreditPageToast(
           score === null
-            ? "✅ 近一周没有积分交易记录，将以当前积分作为基准"
-            : `✅ 今日积分起点已同步 (${score})，回到 linux.do 刷新后就能看`,
+            ? "✅ 近一周没有积分交易记录，linux.do 将自动刷新"
+            : `✅ 今日积分起点已同步 (${score})，linux.do 将自动刷新`,
           false,
         );
       })
@@ -579,7 +605,7 @@
   // 创建 LDC 链接元素
   function createLDCLink() {
     const link = document.createElement("a");
-    link.href = "https://credit.linux.do/";
+    link.href = CREDIT_HOME_URL;
     link.target = "_blank";
     link.style.cssText = "color: #3b82f6; text-decoration: underline;";
     link.textContent = "LDC";
@@ -616,14 +642,16 @@
     if (error?.code === "CROSS_SITE_AUTH_REQUIRED") {
       container.appendChild(document.createTextNode("请先去 "));
       container.appendChild(createLDCLink());
-      container.appendChild(document.createTextNode(" 同步一次积分后再刷新"));
+      container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动刷新"));
     } else if (error?.code === "CREDIT_AUTH_REQUIRED") {
       container.appendChild(
         document.createTextNode(isMobile() ? "请先去 " : "请登录 "),
       );
       container.appendChild(createLDCLink());
       if (isMobile()) {
-        container.appendChild(document.createTextNode(" 登录一下，再回来刷新"));
+        container.appendChild(document.createTextNode(" 登录并同步，完成后本页会自动刷新"));
+      } else {
+        container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动刷新"));
       }
     } else if (error?.code === "LINUX_DO_AUTH_REQUIRED") {
       container.appendChild(
@@ -860,16 +888,14 @@
       try {
         // 跨天后刷新基础积分
         try {
-          const cachedBase = getCache(STORAGE_KEY);
+          const cachedBase = getCacheEntry(STORAGE_KEY);
           if (cachedBase === null) {
             currentBaseScore = await fetchBaseScore();
-            // null 表示近期无交易记录，以当前积分作为基准
-            if (currentBaseScore !== null) {
-              setCache(STORAGE_KEY, currentBaseScore);
-            }
+            // null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
+            setCache(STORAGE_KEY, currentBaseScore);
             GM_setValue(CURRENT_SCORE_KEY, null);
           } else {
-            currentBaseScore = cachedBase;
+            currentBaseScore = cachedBase.score;
           }
         } catch (e) {
           console.error("获取基础积分失败:", e);
@@ -1017,15 +1043,14 @@
     }
 
     // 获取基础积分（优先缓存）
-    let baseScore = getCache(STORAGE_KEY);
+    const baseEntry = getCacheEntry(STORAGE_KEY);
+    let baseScore = baseEntry ? baseEntry.score : null;
 
-    if (baseScore === null) {
+    if (baseEntry === null) {
       try {
         baseScore = await fetchBaseScore();
-        // null 表示近期无交易记录，以当前积分作为基准（继续进入 UI）
-        if (baseScore !== null) {
-          setCache(STORAGE_KEY, baseScore);
-        }
+        // null 表示近期无交易记录，也要记录当天已同步（继续进入 UI）。
+        setCache(STORAGE_KEY, baseScore);
       } catch (e) {
         console.error("获取积分失败:", e);
         if (currentInitId !== initCounter) return;
@@ -1040,6 +1065,8 @@
 
   // 监听 SPA 导航（仅 linux.do）
   if (!isCreditPage()) {
+    registerCreditSyncListener();
+
     let lastPath = location.pathname;
     const onNavigate = () => {
       if (location.pathname !== lastPath) {
