@@ -52,21 +52,162 @@
     IFRAME_INITIAL_WAIT: 500,
   };
 
-  // 通用容器样式
-  const CONTAINER_STYLE = `
+  // 注入全局 CSS 样式表
+  function injectStyles() {
+    const styleId = "linux-do-credit-styles";
+    if (document.getElementById(styleId)) return;
+    const style = document.createElement("style");
+    style.id = styleId;
+    style.textContent = `
+      #linux-do-credit {
         position: fixed;
         bottom: 20px;
         right: 20px;
-        background: #fff;
-        color: #333;
-        padding: 10px 14px;
-        border-radius: 8px;
-        font-size: 14px;
+        background: var(--secondary, #ffffff);
+        color: var(--primary, #333333);
+        padding: 8px 14px;
+        border-radius: 12px;
+        font-size: 13px;
+        font-family: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
         z-index: 9999;
-        box-shadow: 0 2px 12px rgba(0,0,0,0.15);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08), 0 1px 4px rgba(0, 0, 0, 0.04);
+        border: 1px solid var(--primary-low, rgba(0, 0, 0, 0.08));
         white-space: nowrap;
         cursor: pointer;
+        user-select: none;
+        transition: transform 0.2s cubic-bezier(0.25, 1, 0.5, 1), box-shadow 0.2s, background-color 0.3s, border-color 0.3s;
+      }
+
+      /* 深色模式下阴影微调 */
+      .d-dark-mode #linux-do-credit,
+      [data-theme="dark"] #linux-do-credit {
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3), 0 1px 4px rgba(0, 0, 0, 0.15);
+      }
+
+      #linux-do-credit:hover {
+        transform: translateY(-2px) scale(1.02);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12), 0 1px 6px rgba(0, 0, 0, 0.06);
+        border-color: var(--primary-low-mid, rgba(0, 0, 0, 0.15));
+      }
+
+      #linux-do-credit:active {
+        transform: translateY(0) scale(0.98);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+      }
+
+      #linux-do-credit.ldc-loading {
+        color: var(--primary-medium, #8e8e93);
+        cursor: default;
+        pointer-events: none;
+      }
+
+      #linux-do-credit.ldc-error {
+        color: var(--primary-medium, #8e8e93);
+        border-color: var(--primary-low, rgba(0, 0, 0, 0.08));
+      }
+
+      #linux-do-credit a {
+        color: var(--tertiary, #3b82f6) !important;
+        text-decoration: none !important;
+        font-weight: 500;
+        transition: color 0.15s;
+      }
+
+      #linux-do-credit a:hover {
+        color: var(--tertiary-hover, #2563eb) !important;
+        text-decoration: underline !important;
+      }
+
+      /* 正积分/负积分的色彩适配（适配论坛原生成功/危险颜色） */
+      .ldc-positive {
+        color: var(--success, #22c55e);
+        font-weight: bold;
+        margin-left: 4px;
+      }
+
+      .ldc-negative {
+        color: var(--primary-medium, #8e8e93);
+        font-weight: bold;
+        margin-left: 4px;
+      }
+
+      /* Tooltip (悬浮提示) 与 箭头 */
+      .ldc-tooltip {
+        position: absolute;
+        bottom: 100%;
+        left: 50%;
+        transform: translateX(-50%);
+        margin-bottom: 10px;
+        padding: 8px 12px;
+        background: var(--primary, #1f2937);
+        color: var(--secondary, #f3f4f6);
+        font-size: 11px;
+        border-radius: 8px;
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.2s cubic-bezier(0.25, 1, 0.5, 1), transform 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15), 0 2px 8px rgba(0, 0, 0, 0.08);
+        z-index: 10000;
+        font-weight: normal;
+        border: 1px solid var(--primary-low, rgba(255, 255, 255, 0.1));
+      }
+
+      .ldc-tooltip-arrow {
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        transform: translateX(-50%);
+        border-width: 6px;
+        border-style: solid;
+        border-color: var(--primary, #1f2937) transparent transparent transparent;
+      }
+
+      .ldc-tooltip-row {
+        margin-bottom: 4px;
+      }
+      .ldc-tooltip-row:last-child {
+        margin-bottom: 0;
+      }
+      .ldc-tooltip-val {
+        color: var(--tertiary, #60a5fa);
+        font-weight: bold;
+      }
+
+      /* credit.linux.do 页面提示 Toast */
+      .ldc-toast {
+        position: fixed;
+        bottom: 20px;
+        right: 20px;
+        padding: 10px 16px;
+        border-radius: 10px;
+        font-size: 13px;
+        z-index: 9999;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+        max-width: 280px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        opacity: 0;
+        transform: translateY(10px);
+        transition: opacity 0.3s, transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+        backdrop-filter: blur(8px);
+      }
+      .ldc-toast.ldc-toast-show {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      .ldc-toast-success {
+        background: rgba(240, 253, 244, 0.9);
+        color: #15803d;
+        border: 1px solid rgba(187, 247, 208, 0.8);
+      }
+      .ldc-toast-error {
+        background: rgba(254, 243, 199, 0.9);
+        color: #b45309;
+        border: 1px solid rgba(252, 211, 77, 0.8);
+      }
     `;
+    document.head.appendChild(style);
+  }
 
   // 格式化日期为 YYYY-MM-DD
   function formatDate(date) {
@@ -331,19 +472,16 @@
   // 在 credit.linux.do 页面上显示提示 toast
   function showCreditPageToast(msg, isError) {
     const toast = document.createElement("div");
-    toast.style.cssText = `
-            position: fixed; bottom: 20px; right: 20px;
-            background: ${isError ? "#fef2f2" : "#f0fdf4"};
-            color: ${isError ? "#991b1b" : "#166534"};
-            border: 1px solid ${isError ? "#fecaca" : "#bbf7d0"};
-            padding: 10px 16px; border-radius: 8px; font-size: 13px;
-            z-index: 9999; box-shadow: 0 2px 12px rgba(0,0,0,0.1);
-            transition: opacity 0.3s; max-width: 280px;
-        `;
+    toast.className = `ldc-toast ${isError ? "ldc-toast-error" : "ldc-toast-success"}`;
     toast.textContent = msg;
     document.body.appendChild(toast);
+    
+    // 强制触发 reflow 以启用 transition
+    toast.getBoundingClientRect();
+    toast.classList.add("ldc-toast-show");
+    
     setTimeout(() => {
-      toast.style.opacity = "0";
+      toast.classList.remove("ldc-toast-show");
       setTimeout(() => toast.remove(), 300);
     }, 3000);
   }
@@ -498,7 +636,6 @@
   function createContainer() {
     const container = document.createElement("div");
     container.id = "linux-do-credit";
-    container.style.cssText = CONTAINER_STYLE;
 
     // 恢复保存的位置
     const savedPos = GM_getValue(POSITION_KEY, null);
@@ -607,7 +744,6 @@
     const link = document.createElement("a");
     link.href = CREDIT_HOME_URL;
     link.target = "_blank";
-    link.style.cssText = "color: #3b82f6; text-decoration: underline;";
     link.textContent = "LDC";
     return link;
   }
@@ -615,29 +751,15 @@
   function createLinuxDoLink() {
     const link = document.createElement("a");
     link.href = "https://linux.do/login";
-    link.style.cssText = "color: #3b82f6; text-decoration: underline;";
     link.textContent = "linux.do";
     return link;
   }
 
-  // 创建 ↻ 重试按钮
-  function createRetryButton(onRetry) {
-    const btn = document.createElement("span");
-    btn.textContent = " ↻";
-    btn.title = "重新获取";
-    btn.style.cssText =
-      "cursor: pointer; font-size: 16px; margin-left: 6px; color: #3b82f6; user-select: none;";
-    btn.onclick = (e) => {
-      e.stopPropagation();
-      onRetry();
-    };
-    return btn;
-  }
-
-  // 显示错误状态（带登录链接和重试按钮）
+  // 显示错误状态（带登录链接）
   function showErrorWithLogin(container, onRetry, error = null) {
     container.textContent = "";
-    container.style.color = "#333";
+    container.className = "ldc-error";
+    container.title = "点击重试";
 
     if (error?.code === "CROSS_SITE_AUTH_REQUIRED") {
       container.appendChild(document.createTextNode("请先去 "));
@@ -662,11 +784,7 @@
         container.appendChild(document.createTextNode("，再回来刷新"));
       }
     } else {
-      container.appendChild(document.createTextNode("获取失败，请重试"));
-    }
-
-    if (onRetry) {
-      container.appendChild(createRetryButton(onRetry));
+      container.appendChild(document.createTextNode("获取失败，点击重试"));
     }
   }
 
@@ -674,6 +792,16 @@
   function showError(onRetry, error = null) {
     const container = createContainer();
     showErrorWithLogin(container, onRetry, error);
+    
+    if (onRetry) {
+      container.title = "点击重试";
+      container.onclick = (e) => {
+        if (container._hasMoved()) return;
+        if (e.target.tagName === "A") return;
+        onRetry();
+      };
+    }
+    
     document.body.appendChild(container);
     return () => {
       if (container.parentNode) container.parentNode.removeChild(container);
@@ -757,67 +885,40 @@
     const updateDisplay = (currentScore) => {
       const diff = currentScore - currentBaseScore;
       const sign = diff >= 0 ? "+" : "";
-      const color = diff >= 0 ? "#22c55e" : "#ef4444";
+      const diffClass = diff >= 0 ? "ldc-positive" : "ldc-negative";
       // 重建会销毁旧 tooltip；若移动端正打开着，稍后用新内容重新展示，避免无故消失
       const wasTooltipVisible = mobile && tooltipState.visible;
+      
       container.textContent = "";
-      container.style.color = "#333";
+      container.className = ""; // 清除 ldc-loading 或 ldc-error 类
+      container.removeAttribute("title");
 
       // "今日:" 标签 —— 移动端点击展示基准 tooltip
       const label = document.createElement("span");
       label.textContent = "今日: ";
       if (mobile) {
         label.dataset.role = "label";
-        label.style.cssText = "cursor: pointer; user-select: none;";
       }
       container.appendChild(label);
 
       // 数字部分 —— 移动端点击重新获取积分
       const span = document.createElement("span");
-      span.style.cssText = `font-weight: bold; color: ${color};`;
+      span.className = diffClass;
       span.textContent = `${sign}${diff}`;
       if (mobile) {
         span.dataset.role = "score";
-        span.style.cssText += " cursor: pointer; user-select: none;";
       }
       container.appendChild(span);
-      container.removeAttribute("title");
 
       const tooltip = document.createElement("div");
-      tooltip.style.cssText = `
-        position: absolute;
-        bottom: 100%;
-        left: 50%;
-        transform: translateX(-50%);
-        margin-bottom: 8px;
-        padding: 6px 12px;
-        background: #1f2937;
-        color: #f3f4f6;
-        font-size: 12px;
-        border-radius: 6px;
-        white-space: nowrap;
-        pointer-events: none;
-        opacity: 0;
-        transition: opacity 0.2s, transform 0.2s;
-        box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-        z-index: 10000;
-        font-weight: normal;
-      `;
+      tooltip.className = "ldc-tooltip";
       tooltip.innerHTML = `
-        <div style="margin-bottom: 4px;">当前: <span style="color: #60a5fa; font-weight: bold;">${currentScore}</span></div>
-        <div>基准: <span style="font-weight: bold;">${currentBaseScore}</span></div>
+        <div class="ldc-tooltip-row">当前: <span class="ldc-tooltip-val">${currentScore}</span></div>
+        <div class="ldc-tooltip-row">基准: <span style="font-weight: bold;">${currentBaseScore}</span></div>
       `;
 
       const arrow = document.createElement("div");
-      arrow.style.cssText = `
-        position: absolute;
-        top: 100%;
-        left: 50%;
-        transform: translateX(-50%);
-        border-width: 5px;
-        border-style: solid;
-        border-color: #1f2937 transparent transparent transparent;
-      `;
+      arrow.className = "ldc-tooltip-arrow";
       tooltip.appendChild(arrow);
       container.appendChild(tooltip);
 
@@ -859,13 +960,13 @@
       return await fetchScoreViaIframe();
     };
 
-    // 显示带重试按钮的警告
+    // 显示带重试指示的警告
     const showWarning = (msg) => {
       resetTooltip();
       container.textContent = "";
-      container.style.color = "#333";
-      container.appendChild(document.createTextNode(msg));
-      container.appendChild(createRetryButton(doFetch));
+      container.className = "ldc-error";
+      container.title = "点击重试";
+      container.appendChild(document.createTextNode(msg + "，点击重试"));
     };
 
     // 获取积分并更新 UI
@@ -882,7 +983,7 @@
         isLoading = true;
         resetTooltip();
         container.textContent = "获取中...";
-        container.style.color = "#999";
+        container.className = "ldc-loading";
       }
 
       try {
@@ -944,6 +1045,12 @@
     container.onclick = (e) => {
       if (container._hasMoved()) return;
       if (e.target.tagName === "A") return;
+
+      if (container.classList.contains("ldc-loading")) return;
+      if (container.classList.contains("ldc-error")) {
+        doFetch();
+        return;
+      }
 
       if (mobile) {
         tapCount++;
@@ -1028,6 +1135,8 @@
       document.addEventListener("DOMContentLoaded", init);
       return;
     }
+
+    injectStyles();
 
     // 如果在 credit.linux.do 页面，仅缓存积分数据，不显示 UI
     if (isCreditPage()) {
