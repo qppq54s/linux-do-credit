@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.11
-// @description  显示 linux.do 今日积分变化；LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
+// @version      3.12
+// @description  显示 linux.do 今日积分变化；跨天自动结转基准（无需每天访问 LDC），LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
 // @match        https://credit.linux.do/*
@@ -290,12 +290,13 @@
     return cache && cache.date === getTodayKey() ? cache : null;
   }
 
-  // 通用缓存写入（记录写入时间，用于过期判断）
-  function setCache(key, score) {
+  // 通用缓存写入（记录写入时间，用于过期判断；extra 可附加标记如 estimated）
+  function setCache(key, score, extra = {}) {
     GM_setValue(key, {
       score,
       date: getTodayKey(),
       ts: Date.now(),
+      ...extra,
     });
   }
 
@@ -524,6 +525,45 @@
       }
       throw e;
     });
+  }
+
+  // 解析今日基准积分：当天缓存 → LDC 接口 → 跨天结转兜底。
+  // 结转兜底：LDC 请求失败（常见为跨站 Cookie 失效导致 401）时，
+  // 用最近一次缓存的当前积分作为今日基准，免去每天手动访问一次 LDC。
+  // 返回缓存记录 { score, estimated? }；仅当无任何可用基准时抛错。
+  async function resolveBaseScoreUncached() {
+    const cached = getCacheEntry(STORAGE_KEY);
+    if (cached) return cached;
+
+    try {
+      // null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
+      const score = await fetchBaseScore();
+      setCache(STORAGE_KEY, score);
+      GM_setValue(CURRENT_SCORE_KEY, null);
+      return getCacheEntry(STORAGE_KEY);
+    } catch (e) {
+      const prev = GM_getValue(CURRENT_SCORE_KEY, null);
+      if (prev && typeof prev.score === "number") {
+        console.warn("[LDC] 获取基准失败，结转上次积分作为今日基准:", prev.score, e);
+        // 保留 CURRENT_SCORE_KEY 不清除：它是结转来源（若今天当前积分一直获取失败，
+        // 次日仍可再次结转）；显示层读取时有日期校验，不会误用旧值
+        setCache(STORAGE_KEY, prev.score, { estimated: true });
+        return getCacheEntry(STORAGE_KEY);
+      }
+      throw e;
+    }
+  }
+
+  // 并发去重：init 与 SPA 导航、后台刷新可能同时解析基准，
+  // 共享同一次请求，避免重复请求 LDC，也避免失败路径之间互相竞争
+  let baseScoreResolving = null;
+  function resolveBaseScore() {
+    if (!baseScoreResolving) {
+      baseScoreResolving = resolveBaseScoreUncached().finally(() => {
+        baseScoreResolving = null;
+      });
+    }
+    return baseScoreResolving;
   }
 
   // 等待元素出现（在指定文档中）
@@ -821,6 +861,7 @@
 
     let isLoading = false;
     let currentBaseScore = baseScore;
+    let baseEstimated = !!getCacheEntry(STORAGE_KEY)?.estimated;
     const mobile = isMobile();
 
     // tooltip 状态（移动端单击切换需要跨调用复用）
@@ -914,7 +955,7 @@
       tooltip.className = "ldc-tooltip";
       tooltip.innerHTML = `
         <div class="ldc-tooltip-row">当前: <span class="ldc-tooltip-val">${currentScore}</span></div>
-        <div class="ldc-tooltip-row">基准: <span style="font-weight: bold;">${currentBaseScore}</span></div>
+        <div class="ldc-tooltip-row">基准: <span style="font-weight: bold;">${currentBaseScore}</span>${baseEstimated ? "（自动结转）" : ""}</div>
       `;
 
       const arrow = document.createElement("div");
@@ -987,17 +1028,11 @@
       }
 
       try {
-        // 跨天后刷新基础积分
+        // 跨天后刷新基础积分（失败时自动结转上次积分，无需每天访问 LDC）
         try {
-          const cachedBase = getCacheEntry(STORAGE_KEY);
-          if (cachedBase === null) {
-            currentBaseScore = await fetchBaseScore();
-            // null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
-            setCache(STORAGE_KEY, currentBaseScore);
-            GM_setValue(CURRENT_SCORE_KEY, null);
-          } else {
-            currentBaseScore = cachedBase.score;
-          }
+          const baseEntry = await resolveBaseScore();
+          currentBaseScore = baseEntry ? baseEntry.score : null;
+          baseEstimated = !!(baseEntry && baseEntry.estimated);
         } catch (e) {
           console.error("获取基础积分失败:", e);
           // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
@@ -1014,6 +1049,7 @@
             // 首次获取且无基准时，以当前积分作为基准（今日从 +0 开始计）
             if (currentBaseScore === null) {
               currentBaseScore = currentScore;
+              baseEstimated = false;
               setCache(STORAGE_KEY, currentScore);
             }
             setCache(CURRENT_SCORE_KEY, currentScore);
@@ -1151,21 +1187,16 @@
       currentCleanup = null;
     }
 
-    // 获取基础积分（优先缓存）
-    const baseEntry = getCacheEntry(STORAGE_KEY);
-    let baseScore = baseEntry ? baseEntry.score : null;
-
-    if (baseEntry === null) {
-      try {
-        baseScore = await fetchBaseScore();
-        // null 表示近期无交易记录，也要记录当天已同步（继续进入 UI）。
-        setCache(STORAGE_KEY, baseScore);
-      } catch (e) {
-        console.error("获取积分失败:", e);
-        if (currentInitId !== initCounter) return;
-        currentCleanup = showError(init, e);
-        return;
-      }
+    // 获取基础积分（优先缓存；失败时自动结转上次积分，无需每天访问 LDC）
+    let baseScore = null;
+    try {
+      const baseEntry = await resolveBaseScore();
+      baseScore = baseEntry ? baseEntry.score : null;
+    } catch (e) {
+      console.error("获取积分失败:", e);
+      if (currentInitId !== initCounter) return;
+      currentCleanup = showError(init, e);
+      return;
     }
 
     if (currentInitId !== initCounter) return;
