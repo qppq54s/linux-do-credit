@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.12
+// @version      3.13
 // @description  显示 linux.do 今日积分变化；跨天自动结转基准（无需每天访问 LDC），LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
@@ -27,7 +27,13 @@
   const CREDIT_HOME_URL = "https://credit.linux.do/";
 
   // 缓存 key
-  const STORAGE_KEY = "linux_do_credit_cache";
+  // BASE_SCORE_KEY：今日基准积分（来自 LDC，或结转自昨日当前积分）。
+  //   过期策略：date-only —— 当天命中即用，不校验 ts；当天内 estimated 状态
+  //   由 resolveBaseScoreUncached 强制重试来纠正（见自愈机制）。
+  const BASE_SCORE_KEY = "linux_do_credit_cache";
+  // CURRENT_SCORE_KEY：当前总积分（最新一次取到的当前积分）。
+  //   过期策略：date + ts —— getCacheEntry 只过 date，CURRENT_SCORE_TTL（2min）
+  //   的 ts 校验在使用点手动做。基准整天稳定 vs 当前积分易变，故二者不对称。
   const CURRENT_SCORE_KEY = "linux_do_current_score_cache";
   const POSITION_KEY = "linux_do_credit_position";
   const SYNC_SIGNAL_KEY = "linux_do_credit_sync_signal";
@@ -311,12 +317,9 @@
     return parseCompactNumberText(userEl.textContent);
   }
 
-  // 判断是否在排行榜页面
+  // 判断是否在排行榜页面（兼容 /leaderboard/{period} 等子路径，避免漏判后多走一次 iframe）
   function isLeaderboardPage() {
-    return (
-      location.pathname === "/leaderboard" ||
-      location.pathname === "/leaderboard/"
-    );
+    return location.pathname.startsWith("/leaderboard");
   }
 
   function createAuthRequiredError(code, message = "未登录或无权限") {
@@ -492,7 +495,7 @@
     fetchBaseScoreDirectly()
       .then((score) => {
         // score 为 null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
-        setCache(STORAGE_KEY, score);
+        setCache(BASE_SCORE_KEY, score);
         GM_setValue(CURRENT_SCORE_KEY, null);
         notifyCreditSyncComplete(score);
         console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
@@ -531,24 +534,32 @@
   // 结转兜底：LDC 请求失败（常见为跨站 Cookie 失效导致 401）时，
   // 用最近一次缓存的当前积分作为今日基准，免去每天手动访问一次 LDC。
   // 返回缓存记录 { score, estimated? }；仅当无任何可用基准时抛错。
+  //
+  // 自愈机制：当天缓存若带 estimated（结转产生的猜测值），当天内仍会
+  // 强制重新请求 LDC 一次 —— 一旦真实请求成功就把基准纠正为真实值并抹除
+  // estimated 标记，避免 tooltip 全天显示"自动结转"且基准不准。
   async function resolveBaseScoreUncached() {
-    const cached = getCacheEntry(STORAGE_KEY);
-    if (cached) return cached;
+    const cached = getCacheEntry(BASE_SCORE_KEY);
+    if (cached && !cached.estimated) return cached;
+    // estimated 缓存只作为"拿不到更好值时"的兜底，落盘备用
+    const fallback = cached || null;
 
     try {
       // null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
       const score = await fetchBaseScore();
-      setCache(STORAGE_KEY, score);
+      setCache(BASE_SCORE_KEY, score);
       GM_setValue(CURRENT_SCORE_KEY, null);
-      return getCacheEntry(STORAGE_KEY);
+      return getCacheEntry(BASE_SCORE_KEY);
     } catch (e) {
+      // 已有结转基准（estimated）：保留它继续用，不重复打日志
+      if (fallback) return fallback;
       const prev = GM_getValue(CURRENT_SCORE_KEY, null);
       if (prev && typeof prev.score === "number") {
         console.warn("[LDC] 获取基准失败，结转上次积分作为今日基准:", prev.score, e);
         // 保留 CURRENT_SCORE_KEY 不清除：它是结转来源（若今天当前积分一直获取失败，
         // 次日仍可再次结转）；显示层读取时有日期校验，不会误用旧值
-        setCache(STORAGE_KEY, prev.score, { estimated: true });
-        return getCacheEntry(STORAGE_KEY);
+        setCache(BASE_SCORE_KEY, prev.score, { estimated: true });
+        return getCacheEntry(BASE_SCORE_KEY);
       }
       throw e;
     }
@@ -795,8 +806,8 @@
     return link;
   }
 
-  // 显示错误状态（带登录链接）
-  function showErrorWithLogin(container, onRetry, error = null) {
+  // 显示错误状态（带登录链接）。重试逻辑由调用方在 container.onclick 中绑定。
+  function showErrorWithLogin(container, error = null) {
     container.textContent = "";
     container.className = "ldc-error";
     container.title = "点击重试";
@@ -831,7 +842,7 @@
   // 显示仅含错误提示的容器
   function showError(onRetry, error = null) {
     const container = createContainer();
-    showErrorWithLogin(container, onRetry, error);
+    showErrorWithLogin(container, error);
     
     if (onRetry) {
       container.title = "点击重试";
@@ -861,7 +872,7 @@
 
     let isLoading = false;
     let currentBaseScore = baseScore;
-    let baseEstimated = !!getCacheEntry(STORAGE_KEY)?.estimated;
+    let baseEstimated = !!getCacheEntry(BASE_SCORE_KEY)?.estimated;
     const mobile = isMobile();
 
     // tooltip 状态（移动端单击切换需要跨调用复用）
@@ -912,6 +923,10 @@
       else showTooltip();
     };
 
+    // 统一管理本实例的 document 级 listener：cleanup 时一次 abort，
+    // 降低旧实例闭包/引用残留风险（替代手工 removeEventListener 的散点清理）
+    const ac = new AbortController();
+
     // 移动端：点容器外关闭 tooltip
     const onDocTouch = (e) => {
       if (!tooltipState.visible) return;
@@ -919,7 +934,10 @@
       hideTooltip();
     };
     if (mobile) {
-      document.addEventListener("touchstart", onDocTouch, { passive: true });
+      document.addEventListener("touchstart", onDocTouch, {
+        passive: true,
+        signal: ac.signal,
+      });
     }
 
     // 更新显示
@@ -1018,16 +1036,22 @@
       // 后台（自动）：跨 SPA 导航实例去重，避免重复加载 iframe
       if (background) {
         if (fetchInFlight) return;
-        fetchInFlight = true;
       } else {
         if (isLoading) return;
-        isLoading = true;
-        resetTooltip();
-        container.textContent = "获取中...";
-        container.className = "ldc-loading";
       }
 
       try {
+        // flag 在 try 内置位，保证任意异常路径都由 finally 统一清理，
+        // 不会因 try 之前抛错导致 flag 卡死
+        if (background) {
+          fetchInFlight = true;
+        } else {
+          isLoading = true;
+          resetTooltip();
+          container.textContent = "获取中...";
+          container.className = "ldc-loading";
+        }
+
         // 跨天后刷新基础积分（失败时自动结转上次积分，无需每天访问 LDC）
         try {
           const baseEntry = await resolveBaseScore();
@@ -1038,7 +1062,7 @@
           // 鉴权错误即使在后台也浮现；瞬时错误仅前台提示
           if (!background || isAuthError(e)) {
             resetTooltip();
-            showErrorWithLogin(container, doFetch, e);
+            showErrorWithLogin(container, e);
           }
           return;
         }
@@ -1046,11 +1070,13 @@
         try {
           const currentScore = await fetchCurrentScore();
           if (currentScore !== null) {
-            // 首次获取且无基准时，以当前积分作为基准（今日从 +0 开始计）
+            // 首次获取且无基准时，以当前积分作为基准（今日从 +0 开始计）。
+            // 这是"猜测基准"，标记 estimated=true，让 tooltip 如实提示、
+            // 且后续 resolveBaseScore 仍有机会被真实 LDC 值纠正
             if (currentBaseScore === null) {
               currentBaseScore = currentScore;
-              baseEstimated = false;
-              setCache(STORAGE_KEY, currentScore);
+              baseEstimated = true;
+              setCache(BASE_SCORE_KEY, currentScore, { estimated: true });
             }
             setCache(CURRENT_SCORE_KEY, currentScore);
             updateDisplay(currentScore);
@@ -1062,7 +1088,7 @@
           // 鉴权错误即使在后台也浮现（提示去登录）；瞬时错误仅前台提示
           if (isAuthError(e)) {
             resetTooltip();
-            showErrorWithLogin(container, doFetch, e);
+            showErrorWithLogin(container, e);
           } else if (!background) {
             showWarning("积分获取失败");
           }
@@ -1093,10 +1119,13 @@
         if (clickTimeout) clearTimeout(clickTimeout);
 
         if (tapCount >= 2) {
-          // 双击 —— 清理缓存
+          // 双击 —— 清理缓存。先清掉 pending timer，避免 reload 在途时旧 timer fire 触发多余动作
+          if (clickTimeout) {
+            clearTimeout(clickTimeout);
+            clickTimeout = null;
+          }
           tapCount = 0;
-          clickTimeout = null;
-          GM_setValue(STORAGE_KEY, null);
+          GM_setValue(BASE_SCORE_KEY, null);
           GM_setValue(CURRENT_SCORE_KEY, null);
           GM_setValue(POSITION_KEY, null);
           location.reload();
@@ -1125,7 +1154,7 @@
     // 双击清理缓存（桌面端）
     container.ondblclick = () => {
       if (clickTimeout) clearTimeout(clickTimeout);
-      GM_setValue(STORAGE_KEY, null);
+      GM_setValue(BASE_SCORE_KEY, null);
       GM_setValue(CURRENT_SCORE_KEY, null);
       GM_setValue(POSITION_KEY, null);
       location.reload();
@@ -1156,7 +1185,8 @@
     return () => {
       if (clickTimeout) clearTimeout(clickTimeout);
       clearInterval(intervalId);
-      if (mobile) document.removeEventListener("touchstart", onDocTouch);
+      // 一次 abort 即移除所有经由 ac.signal 注册的 document 级 listener
+      ac.abort();
       if (container.parentNode) container.parentNode.removeChild(container);
     };
   }
@@ -1207,25 +1237,33 @@
   if (!isCreditPage()) {
     registerCreditSyncListener();
 
-    let lastPath = location.pathname;
+    // 记录上次导航位置（pathname + search），hash 变化另由 popstate/hashchange 覆盖
+    let lastUrl = location.pathname + location.search;
     const onNavigate = () => {
-      if (location.pathname !== lastPath) {
-        lastPath = location.pathname;
+      const cur = location.pathname + location.search;
+      if (cur !== lastUrl) {
+        lastUrl = cur;
         init();
       }
     };
 
     window.addEventListener("popstate", onNavigate);
+    window.addEventListener("hashchange", onNavigate);
 
+    // hook pushState/replaceState 调用链，解耦 onNavigate 执行（避免被框架
+    // 自带的同名 hook 链阻断 next hooked function 收到的事件）
     const origPushState = history.pushState;
     const origReplaceState = history.replaceState;
     history.pushState = function (...args) {
-      origPushState.apply(this, args);
-      onNavigate();
+      const ret = origPushState.apply(this, args);
+      // 异步触发，让本次 hook 链上后续 hook 也已执行完，再判定导航
+      setTimeout(onNavigate, 0);
+      return ret;
     };
     history.replaceState = function (...args) {
-      origReplaceState.apply(this, args);
-      onNavigate();
+      const ret = origReplaceState.apply(this, args);
+      setTimeout(onNavigate, 0);
+      return ret;
     };
   }
 
