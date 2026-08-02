@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.13
+// @version      3.14
 // @description  显示 linux.do 今日积分变化；跨天自动结转基准（无需每天访问 LDC），LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
 // @author       qppq54s
 // @match        https://linux.do/*
