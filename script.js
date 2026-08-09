@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.14
-// @description  显示 linux.do 今日积分变化；跨天自动结转基准（无需每天访问 LDC），LDC 同步后自动刷新，每半小时自动刷新，双击清除缓存
+// @version      3.16
+// @description  显示 linux.do 今日积分变化；跨天自动结转基准（无需每天访问 LDC），LDC 同步后自动更新，每半小时自动刷新，双击清除缓存并复位位置
 // @author       qppq54s
 // @match        https://linux.do/*
 // @match        https://credit.linux.do/*
@@ -29,7 +29,8 @@
   // 缓存 key
   // BASE_SCORE_KEY：今日基准积分（来自 LDC，或结转自昨日当前积分）。
   //   过期策略：date-only —— 当天命中即用，不校验 ts；当天内 estimated 状态
-  //   由 resolveBaseScoreUncached 强制重试来纠正（见自愈机制）。
+  //   由 resolveBaseScoreUncached 节流重试来纠正（见自愈机制）；settled 标记
+  //   表示当天已确认拿不到更好的真实值，不再重试。
   const BASE_SCORE_KEY = "linux_do_credit_cache";
   // CURRENT_SCORE_KEY：当前总积分（最新一次取到的当前积分）。
   //   过期策略：date + ts —— getCacheEntry 只过 date，CURRENT_SCORE_TTL（2min）
@@ -45,6 +46,9 @@
   const AUTO_REFRESH_INTERVAL = 30 * 60 * 1000;
   // 当前积分缓存超过此时长视为过期，下次展示后在后台静默刷新
   const CURRENT_SCORE_TTL = 2 * 60 * 1000;
+  // estimated（结转/猜测）基准自愈重试的最小间隔：距上次尝试不足该时长时
+  // 直接沿用结转值，避免持久失败场景下每次刷新都对 LDC 发注定失败的请求
+  const ESTIMATED_RETRY_INTERVAL = 10 * 60 * 1000;
 
   // DOM 选择器
   const SELECTORS = {
@@ -81,6 +85,7 @@
         white-space: nowrap;
         cursor: pointer;
         user-select: none;
+        touch-action: manipulation; /* 移动端双击清缓存时不触发页面缩放 */
         transition: transform 0.2s cubic-bezier(0.25, 1, 0.5, 1), box-shadow 0.2s, background-color 0.3s, border-color 0.3s;
       }
 
@@ -290,10 +295,13 @@
     return new Date().toDateString();
   }
 
-  // 通用缓存读取（当天有效），返回完整记录 { score, date, ts } 或 null
+  // 通用缓存读取（当天有效），返回完整记录 { score, date, ts } 或 null。
+  // score 只接受 null（基准键的"当天无交易"态）或有限数字，防御旧版本/损坏数据
   function getCacheEntry(key) {
     const cache = GM_getValue(key, null);
-    return cache && cache.date === getTodayKey() ? cache : null;
+    if (!cache || cache.date !== getTodayKey()) return null;
+    if (cache.score !== null && !Number.isFinite(cache.score)) return null;
+    return cache;
   }
 
   // 通用缓存写入（记录写入时间，用于过期判断；extra 可附加标记如 estimated）
@@ -426,6 +434,45 @@
     });
   }
 
+  // 将一次成功的 LDC 同步结果落盘为今日基准，返回是否发生实质变更
+  // （调用方据此决定是否广播信号）。写入前重读缓存，缩小与其他标签页的竞态窗口。
+  // score 为 null（近一周无交易记录）时 null 并不比数字基准更准，按优先级：
+  //   1. 已有数字基准 → 保留（estimated 升级 settled，终结当天重试）；
+  //   2. 有最近一次当前积分（可能是昨天的）→ 结转为基准，与请求失败时的
+  //      结转语义一致，避免显示层只能以"今天首见当前分"起算、吞掉此前增量；
+  //   3. 都没有 → 落盘 null，显示层将以首见当前分起算。
+  function commitSyncedBaseScore(score) {
+    const prev = getCacheEntry(BASE_SCORE_KEY);
+    if (score === null) {
+      if (prev && typeof prev.score === "number") {
+        // 真实基准无需改写；estimated 基准升级 settled
+        if (prev.estimated && !prev.settled) {
+          setCache(BASE_SCORE_KEY, prev.score, {
+            estimated: true,
+            settled: true,
+          });
+        }
+        return false;
+      }
+      const lastCurrent = GM_getValue(CURRENT_SCORE_KEY, null);
+      if (lastCurrent && Number.isFinite(lastCurrent.score)) {
+        // 保留 CURRENT_SCORE_KEY 不清除：显示层有日期校验，不会误用旧值
+        setCache(BASE_SCORE_KEY, lastCurrent.score, {
+          estimated: true,
+          settled: true,
+        });
+        return true;
+      }
+    }
+    const unchanged = !!prev && !prev.estimated && prev.score === score;
+    setCache(BASE_SCORE_KEY, score);
+    if (!unchanged) {
+      // 基准变了：当前积分缓存相对新基准已不可信，清掉让显示层重新获取
+      GM_setValue(CURRENT_SCORE_KEY, null);
+    }
+    return !unchanged;
+  }
+
   function registerCreditSyncListener() {
     if (typeof GM_addValueChangeListener !== "function") return;
 
@@ -438,9 +485,9 @@
       if (signalTs <= lastSignalTs) return;
       lastSignalTs = signalTs;
 
-      setTimeout(() => {
-        location.reload();
-      }, 300);
+      // 软刷新：重建悬浮窗并重新解析基准/当前分。不整页 reload，避免打断
+      // 正在浏览/输入的用户；credit 页已写入新基准（必要时已清空当前分缓存）
+      init();
     });
   }
 
@@ -495,14 +542,15 @@
     fetchBaseScoreDirectly()
       .then((score) => {
         // score 为 null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
-        setCache(BASE_SCORE_KEY, score);
-        GM_setValue(CURRENT_SCORE_KEY, null);
-        notifyCreditSyncComplete(score);
+        const changed = commitSyncedBaseScore(score);
+        // 基准无实质变化时不广播，避免逛 LDC 期间反复触发 linux.do 侧刷新
+        if (changed) notifyCreditSyncComplete(score);
         console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
+        const suffix = changed ? "，linux.do 侧会自动更新" : "";
         showCreditPageToast(
           score === null
-            ? "✅ 近一周没有积分交易记录，linux.do 将自动刷新"
-            : `✅ 今日积分起点已同步 (${score})，linux.do 将自动刷新`,
+            ? `✅ 近一周没有积分交易记录${suffix}`
+            : `✅ 今日积分起点已同步 (${score})${suffix}`,
           false,
         );
       })
@@ -533,28 +581,43 @@
   // 解析今日基准积分：当天缓存 → LDC 接口 → 跨天结转兜底。
   // 结转兜底：LDC 请求失败（常见为跨站 Cookie 失效导致 401）时，
   // 用最近一次缓存的当前积分作为今日基准，免去每天手动访问一次 LDC。
-  // 返回缓存记录 { score, estimated? }；仅当无任何可用基准时抛错。
+  // 返回缓存记录 { score, estimated?, settled? }；仅当无任何可用基准时抛错。
   //
-  // 自愈机制：当天缓存若带 estimated（结转产生的猜测值），当天内仍会
-  // 强制重新请求 LDC 一次 —— 一旦真实请求成功就把基准纠正为真实值并抹除
-  // estimated 标记，避免 tooltip 全天显示"自动结转"且基准不准。
+  // 自愈机制：当天缓存若带 estimated（结转产生的猜测值）且未 settled，
+  // 会重新请求 LDC 纠正 —— 但两次尝试至少间隔 ESTIMATED_RETRY_INTERVAL，
+  // 避免持久失败场景（如 Safari 跨站 Cookie 受限）下每次刷新都发请求。
+  // settled 表示当天已确认拿不到更好的真实值（LDC 明确答复无交易记录），不再重试。
   async function resolveBaseScoreUncached() {
     const cached = getCacheEntry(BASE_SCORE_KEY);
-    if (cached && !cached.estimated) return cached;
+    if (cached && (!cached.estimated || cached.settled)) return cached;
     // estimated 缓存只作为"拿不到更好值时"的兜底，落盘备用
     const fallback = cached || null;
 
+    if (
+      fallback &&
+      Date.now() - (fallback.retryTs || fallback.ts || 0) <
+        ESTIMATED_RETRY_INTERVAL
+    ) {
+      return fallback;
+    }
+
     try {
-      // null 表示近期无交易记录，也要记录当天已同步，避免反复提示同步 LDC。
       const score = await fetchBaseScore();
-      setCache(BASE_SCORE_KEY, score);
-      GM_setValue(CURRENT_SCORE_KEY, null);
+      commitSyncedBaseScore(score);
       return getCacheEntry(BASE_SCORE_KEY);
     } catch (e) {
-      // 已有结转基准（estimated）：保留它继续用，不重复打日志
-      if (fallback) return fallback;
+      // 请求期间 credit 页可能已同步真实基准（跨标签竞态），别用结转值覆盖它
+      const latest = getCacheEntry(BASE_SCORE_KEY);
+      if (latest && !latest.estimated) return latest;
+      if (fallback) {
+        // 已有结转基准：记录本次尝试时间用于节流，继续沿用。
+        // 以 latest 为准合并（它可能比 fallback 新，如已被标记 settled）
+        const base = latest || fallback;
+        GM_setValue(BASE_SCORE_KEY, { ...base, retryTs: Date.now() });
+        return getCacheEntry(BASE_SCORE_KEY) || base;
+      }
       const prev = GM_getValue(CURRENT_SCORE_KEY, null);
-      if (prev && typeof prev.score === "number") {
+      if (prev && Number.isFinite(prev.score)) {
         console.warn("[LDC] 获取基准失败，结转上次积分作为今日基准:", prev.score, e);
         // 保留 CURRENT_SCORE_KEY 不清除：它是结转来源（若今天当前积分一直获取失败，
         // 次日仍可再次结转）；显示层读取时有日期校验，不会误用旧值
@@ -565,7 +628,7 @@
     }
   }
 
-  // 并发去重：init 与 SPA 导航、后台刷新可能同时解析基准，
+  // 并发去重：init（首次加载/信号软刷新/错误重试）与后台刷新可能同时解析基准，
   // 共享同一次请求，避免重复请求 LDC，也避免失败路径之间互相竞争
   let baseScoreResolving = null;
   function resolveBaseScore() {
@@ -627,7 +690,11 @@
     const data = await res.json();
     const score = data?.personal?.user?.total_score;
     if (typeof score !== "number") {
-      throw new Error("排行榜数据中没有当前用户积分");
+      // JSON 正常但没有本人条目：多为"未上榜"稳定态（新号/零分）。
+      // 单独标记，让调用方跳过昂贵的 iframe 兜底（同一数据源，结果不会更好）
+      const err = new Error("排行榜数据中没有当前用户积分（可能未上榜）");
+      err.code = "SCORE_UNAVAILABLE";
+      throw err;
     }
     return score;
   }
@@ -721,8 +788,21 @@
     let startX, startY, initialX, initialY;
     let cachedWidth, cachedHeight; // 缓存容器尺寸，避免拖拽时重复触发 reflow
 
+    const removeDocListeners = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("touchmove", onMove);
+      document.removeEventListener("mouseup", onEnd);
+      document.removeEventListener("touchend", onEnd);
+    };
+
     const onMove = (e) => {
       if (!isDragging) return;
+      // 实例可能在拖拽中被清理（软刷新）：终止拖拽并立即解绑 document 监听
+      if (!container.isConnected) {
+        isDragging = false;
+        removeDocListeners();
+        return;
+      }
       const touch = e.touches ? e.touches[0] : e;
       const dx = touch.clientX - startX;
       const dy = touch.clientY - startY;
@@ -749,14 +829,12 @@
       if (!isDragging) return;
       isDragging = false;
       container.style.transition = "";
-      if (hasMoved) {
+      // 已脱离 DOM 时 rect 全为 0，跳过保存以免把位置写成 (0,0)
+      if (hasMoved && container.isConnected) {
         const rect = container.getBoundingClientRect();
         GM_setValue(POSITION_KEY, { x: rect.left, y: rect.top });
       }
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("touchmove", onMove);
-      document.removeEventListener("mouseup", onEnd);
-      document.removeEventListener("touchend", onEnd);
+      removeDocListeners();
     };
 
     const onStart = (e) => {
@@ -815,16 +893,16 @@
     if (error?.code === "CROSS_SITE_AUTH_REQUIRED") {
       container.appendChild(document.createTextNode("请先去 "));
       container.appendChild(createLDCLink());
-      container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动刷新"));
+      container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动更新"));
     } else if (error?.code === "CREDIT_AUTH_REQUIRED") {
       container.appendChild(
         document.createTextNode(isMobile() ? "请先去 " : "请登录 "),
       );
       container.appendChild(createLDCLink());
       if (isMobile()) {
-        container.appendChild(document.createTextNode(" 登录并同步，完成后本页会自动刷新"));
+        container.appendChild(document.createTextNode(" 登录并同步，完成后本页会自动更新"));
       } else {
-        container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动刷新"));
+        container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动更新"));
       }
     } else if (error?.code === "LINUX_DO_AUTH_REQUIRED") {
       container.appendChild(
@@ -854,16 +932,19 @@
     }
     
     document.body.appendChild(container);
+    // 挂载后约束保存的位置回可视区域，避免错误提示整个落在视口外
+    container._constrainPosition?.();
     return () => {
       if (container.parentNode) container.parentNode.removeChild(container);
     };
   }
 
-  // 后台刷新进行中标志（仅后台请求使用，跨 SPA 导航实例共享，避免重复加载 iframe）
+  // 后台刷新进行中标志（仅后台请求使用，跨 UI 实例共享 —— 软刷新会重建实例，
+  // 旧实例未完成的请求不应与新实例的重复发起）
   let fetchInFlight = false;
 
-  // 创建 UI（统一排行榜页面和普通页面）
-  function createUI(baseScore, onLeaderboard) {
+  // 创建 UI（统一排行榜页面和普通页面；是否在排行榜页由取分时动态判断）
+  function createUI(baseScore) {
     const container = createContainer();
     document.body.appendChild(container);
 
@@ -871,6 +952,8 @@
     container._constrainPosition?.();
 
     let isLoading = false;
+    // 最近一次 doFetch 尝试（无论成败），供悬停校正退避，避免持续失败时反复发请求
+    let lastFetchAttemptTs = 0;
     let currentBaseScore = baseScore;
     let baseEstimated = !!getCacheEntry(BASE_SCORE_KEY)?.estimated;
     const mobile = isMobile();
@@ -919,8 +1002,12 @@
     };
 
     const toggleTooltip = () => {
-      if (tooltipState.visible) hideTooltip();
-      else showTooltip();
+      if (tooltipState.visible) {
+        hideTooltip();
+      } else {
+        showTooltip();
+        refreshIfStale();
+      }
     };
 
     // 统一管理本实例的 document 级 listener：cleanup 时一次 abort，
@@ -989,6 +1076,7 @@
         container.onmouseenter = () => {
           tooltip.style.opacity = "1";
           tooltip.style.transform = "translateX(-50%) translateY(-2px)";
+          refreshIfStale();
         };
         container.onmouseleave = () => {
           tooltip.style.opacity = "0";
@@ -1001,21 +1089,33 @@
     };
 
     // 获取当前积分：优先 JSON 接口（不受站点前端资源故障影响）；
-    // 失败时回退 DOM 方式（排行榜页直接读，否则走隐藏 iframe）
+    // 失败时回退 DOM 方式（排行榜页直接读，否则走隐藏 iframe）。
+    // "未上榜"（SCORE_UNAVAILABLE）是稳定态：只做排行榜页的零成本 DOM 兜底
+    // （防 JSON 结构变动误判），不加载昂贵的 iframe
     const fetchCurrentScore = async () => {
+      let unavailable = null;
       try {
         return await fetchScoreViaJSON();
       } catch (e) {
         if (isAuthError(e)) throw e;
-        console.warn("[LDC] JSON 接口获取积分失败，回退 DOM 方式:", e);
+        if (e?.code === "SCORE_UNAVAILABLE") {
+          unavailable = e;
+        } else {
+          console.warn("[LDC] JSON 接口获取积分失败，回退 DOM 方式:", e);
+        }
       }
-      if (onLeaderboard) {
+      if (isLeaderboardPage()) {
         const userEl = await waitForElement(document, SELECTORS.USER_SCORE);
-        if (!userEl && isAuthRequiredPage(document)) {
-          throw createAuthRequiredError("LINUX_DO_AUTH_REQUIRED");
+        if (!userEl) {
+          // 未上榜时页面上本来就没有本人行，别再走登录启发式误判成"请登录"
+          if (unavailable) throw unavailable;
+          if (isAuthRequiredPage(document)) {
+            throw createAuthRequiredError("LINUX_DO_AUTH_REQUIRED");
+          }
         }
         return parseScoreFromElement(userEl);
       }
+      if (unavailable) throw unavailable;
       return await fetchScoreViaIframe();
     };
 
@@ -1033,7 +1133,7 @@
     // 但鉴权错误（需用户登录）始终浮现，避免会话过期后一直显示陈旧数值
     const doFetch = async ({ background = false } = {}) => {
       // 前台（用户主动）：仅避免重复触发，不被后台请求阻塞，保证手动刷新有反馈；
-      // 后台（自动）：跨 SPA 导航实例去重，避免重复加载 iframe
+      // 后台（自动）：跨 UI 实例去重，避免重复加载 iframe
       if (background) {
         if (fetchInFlight) return;
       } else {
@@ -1051,6 +1151,7 @@
           container.textContent = "获取中...";
           container.className = "ldc-loading";
         }
+        lastFetchAttemptTs = Date.now();
 
         // 跨天后刷新基础积分（失败时自动结转上次积分，无需每天访问 LDC）
         try {
@@ -1071,12 +1172,17 @@
           const currentScore = await fetchCurrentScore();
           if (currentScore !== null) {
             // 首次获取且无基准时，以当前积分作为基准（今日从 +0 开始计）。
-            // 这是"猜测基准"，标记 estimated=true，让 tooltip 如实提示、
-            // 且后续 resolveBaseScore 仍有机会被真实 LDC 值纠正
+            // 走到这里说明今天 LDC 同步成功但无交易记录（score 为 null 的
+            // 基准只在该情况下写入），当前分已是当天可得的最优基准：标记
+            // estimated 供 tooltip 如实提示；标记 settled 终结当天自愈重试
+            // —— 重查 LDC 只会再拿到 null，反而把基准重置为当前分、累计归零
             if (currentBaseScore === null) {
               currentBaseScore = currentScore;
               baseEstimated = true;
-              setCache(BASE_SCORE_KEY, currentScore, { estimated: true });
+              setCache(BASE_SCORE_KEY, currentScore, {
+                estimated: true,
+                settled: true,
+              });
             }
             setCache(CURRENT_SCORE_KEY, currentScore);
             updateDisplay(currentScore);
@@ -1090,12 +1196,28 @@
             resetTooltip();
             showErrorWithLogin(container, e);
           } else if (!background) {
-            showWarning("积分获取失败");
+            showWarning(
+              e?.code === "SCORE_UNAVAILABLE"
+                ? "未在排行榜中找到你的积分"
+                : "积分获取失败",
+            );
           }
         }
       } finally {
         if (background) fetchInFlight = false;
         else isLoading = false;
+      }
+    };
+
+    // 查看数值（悬停/展开 tooltip）时若当前积分缓存已过期，顺手后台校正：
+    // 不再监听 SPA 导航后，靠这个保证用户注视数值时数据不至于太旧。
+    // 同时按"上次尝试时间"退避：持续失败（缓存一直刷不新）时，悬停不会
+    // 每次都发请求，更不会反复拉起 iframe 兜底
+    const refreshIfStale = () => {
+      if (Date.now() - lastFetchAttemptTs < CURRENT_SCORE_TTL) return;
+      const cur = getCacheEntry(CURRENT_SCORE_KEY);
+      if (!cur || Date.now() - (cur.ts || 0) > CURRENT_SCORE_TTL) {
+        doFetch({ background: true });
       }
     };
 
@@ -1162,13 +1284,17 @@
 
     // 初始显示：有缓存先展示，再按需在后台静默校正（stale-while-revalidate）
     const cachedCurrent = getCacheEntry(CURRENT_SCORE_KEY);
-    if (cachedCurrent === null || currentBaseScore === null) {
+    if (
+      !cachedCurrent ||
+      typeof cachedCurrent.score !== "number" ||
+      currentBaseScore === null
+    ) {
       // 无缓存或无基准：前台获取（显示“获取中...”）
       doFetch();
     } else {
       updateDisplay(cachedCurrent.score);
       if (
-        onLeaderboard ||
+        isLeaderboardPage() ||
         Date.now() - (cachedCurrent.ts || 0) > CURRENT_SCORE_TTL
       ) {
         // 有缓存但可能已过期：后台静默刷新，避免一直显示旧值（常见为 +0）
@@ -1176,10 +1302,25 @@
       }
     }
 
-    // 定时自动刷新（后台静默，避免每半小时闪现“获取中...”）
-    const intervalId = setInterval(
-      () => doFetch({ background: true }),
-      AUTO_REFRESH_INTERVAL,
+    // 定时自动刷新（后台静默，避免每半小时闪现“获取中...”）。
+    // 隐藏标签页跳过本轮、回到前台时补一次：N 个后台标签无需各自轮询
+    // （JSON 故障时它们还会各拉一个完整排行榜 iframe）
+    let missedRefreshWhileHidden = false;
+    const intervalId = setInterval(() => {
+      if (document.hidden) {
+        missedRefreshWhileHidden = true;
+        return;
+      }
+      doFetch({ background: true });
+    }, AUTO_REFRESH_INTERVAL);
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        if (document.hidden || !missedRefreshWhileHidden) return;
+        missedRefreshWhileHidden = false;
+        doFetch({ background: true });
+      },
+      { signal: ac.signal },
     );
 
     return () => {
@@ -1230,41 +1371,14 @@
     }
 
     if (currentInitId !== initCounter) return;
-    currentCleanup = createUI(baseScore, isLeaderboardPage());
+    currentCleanup = createUI(baseScore);
   }
 
-  // 监听 SPA 导航（仅 linux.do）
+  // 悬浮窗是 body 下的 fixed 元素，Discourse 的 SPA 导航不会移除它，数据也与
+  // 路径无关（排行榜页的取分策略在 fetchCurrentScore 内动态判断），因此无需
+  // hook history 监听导航；只监听 credit 侧同步信号做软刷新（仅 linux.do）
   if (!isCreditPage()) {
     registerCreditSyncListener();
-
-    // 记录上次导航位置（pathname + search），hash 变化另由 popstate/hashchange 覆盖
-    let lastUrl = location.pathname + location.search;
-    const onNavigate = () => {
-      const cur = location.pathname + location.search;
-      if (cur !== lastUrl) {
-        lastUrl = cur;
-        init();
-      }
-    };
-
-    window.addEventListener("popstate", onNavigate);
-    window.addEventListener("hashchange", onNavigate);
-
-    // hook pushState/replaceState 调用链，解耦 onNavigate 执行（避免被框架
-    // 自带的同名 hook 链阻断 next hooked function 收到的事件）
-    const origPushState = history.pushState;
-    const origReplaceState = history.replaceState;
-    history.pushState = function (...args) {
-      const ret = origPushState.apply(this, args);
-      // 异步触发，让本次 hook 链上后续 hook 也已执行完，再判定导航
-      setTimeout(onNavigate, 0);
-      return ret;
-    };
-    history.replaceState = function (...args) {
-      const ret = origReplaceState.apply(this, args);
-      setTimeout(onNavigate, 0);
-      return ret;
-    };
   }
 
   init();
