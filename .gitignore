@@ -32,3 +32,4 @@ desktop.ini
 *.bak
 *.backup
 .cache/
+.zcode

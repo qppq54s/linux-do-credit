@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.17
-// @description  显示 linux.do 今日积分变化；后台直接获取 LDC 今日基准，失败时提示登录并同步，每半小时自动刷新，双击清除缓存并复位位置
+// @version      3.18
+// @description  显示 linux.do 今日积分变化；Safari 初始化或手动重试遇到 LDC 401 时自动往返同步，每半小时自动刷新，双击清除缓存并复位位置
 // @author       qppq54s
 // @match        https://linux.do/*
 // @match        https://credit.linux.do/*
@@ -36,6 +36,8 @@
   const CURRENT_SCORE_KEY = "linux_do_current_score_cache";
   const POSITION_KEY = "linux_do_credit_position";
   const SYNC_SIGNAL_KEY = "linux_do_credit_sync_signal";
+  const ROUND_TRIP_STATE_KEY = "linux_do_credit_round_trip_state";
+  const ROUND_TRIP_PARAM = "ldc_return";
 
   // 请求配置
   const PAGE_SIZE = 20;
@@ -43,6 +45,9 @@
   const IFRAME_TIMEOUT = 15000;
   const ELEMENT_WAIT_TIMEOUT = 5000;
   const AUTO_REFRESH_INTERVAL = 30 * 60 * 1000;
+  const ROUND_TRIP_INIT_LIMIT = 2;
+  const ROUND_TRIP_INIT_COOLDOWN = 10 * 60 * 1000;
+  const ROUND_TRIP_MANUAL_COOLDOWN = 30 * 1000;
   // 当前积分缓存超过此时长视为过期，下次展示后在后台静默刷新
   const CURRENT_SCORE_TTL = 2 * 60 * 1000;
 
@@ -472,7 +477,7 @@
 
       // 软刷新：重建悬浮窗并重新解析基准/当前分。不整页 reload，避免打断
       // 正在浏览/输入的用户；credit 页已写入新基准（必要时已清空当前分缓存）
-      init();
+      init("auto");
     });
   }
 
@@ -522,8 +527,34 @@
     }, 3000);
   }
 
+  function consumeRoundTripReturnUrl() {
+    const pageUrl = new URL(location.href);
+    if (!pageUrl.searchParams.has(ROUND_TRIP_PARAM)) return null;
+
+    const returnValues = pageUrl.searchParams.getAll(ROUND_TRIP_PARAM);
+    pageUrl.searchParams.delete(ROUND_TRIP_PARAM);
+    history.replaceState(history.state, "", pageUrl.href);
+
+    if (returnValues.length !== 1) return null;
+    try {
+      const returnUrl = new URL(returnValues[0]);
+      if (
+        returnUrl.protocol !== "https:" ||
+        returnUrl.hostname !== "linux.do" ||
+        returnUrl.username ||
+        returnUrl.password ||
+        (returnUrl.port && returnUrl.port !== "443")
+      ) {
+        return null;
+      }
+      return returnUrl.href;
+    } catch (e) {
+      return null;
+    }
+  }
+
   // 在 credit.linux.do 页面上：同域获取基础积分并缓存
-  function initOnCreditPage() {
+  function initOnCreditPage(returnUrl = null) {
     fetchBaseScoreDirectly()
       .then((score) => {
         commitSyncedBaseScore(score);
@@ -531,6 +562,7 @@
         if (score !== null) {
           GM_setValue(CURRENT_SCORE_KEY, null);
           notifyCreditSyncComplete(score);
+          if (returnUrl) location.replace(returnUrl);
         }
         console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
         const suffix = score !== null ? "，linux.do 侧会自动更新" : "";
@@ -547,19 +579,60 @@
       });
   }
 
-  // 获取今日基础积分
-  function fetchBaseScore() {
-    return fetchBaseScoreViaGM().catch((e) => {
+  function reserveRoundTrip(trigger) {
+    const now = Date.now();
+    const today = getTodayKey();
+    const previous = GM_getValue(ROUND_TRIP_STATE_KEY, {}) || {};
+    const sameDay = previous.date === today;
+    const state = {
+      date: today,
+      initCount: sameDay && Number.isInteger(previous.initCount) ? previous.initCount : 0,
+      lastInitTs: sameDay && Number.isFinite(previous.lastInitTs) ? previous.lastInitTs : 0,
+      lastManualTs: Number.isFinite(previous.lastManualTs) ? previous.lastManualTs : 0,
+    };
+
+    if (trigger === "init") {
       if (
-        e.code === "CREDIT_AUTH_REQUIRED" &&
-        !isCreditPage() &&
-        hasWebKitCrossSiteCookieLimit()
+        state.initCount >= ROUND_TRIP_INIT_LIMIT ||
+        (state.initCount > 0 && now - state.lastInitTs < ROUND_TRIP_INIT_COOLDOWN)
       ) {
-        const authError = new Error(
-          "未登录或无权限（请先去 credit.linux.do 同步一次积分）",
-        );
-        authError.code = "CROSS_SITE_AUTH_REQUIRED";
-        throw authError;
+        return false;
+      }
+      state.initCount++;
+      state.lastInitTs = now;
+    } else if (trigger === "manual") {
+      if (now - state.lastManualTs < ROUND_TRIP_MANUAL_COOLDOWN) return false;
+      state.lastManualTs = now;
+    } else {
+      return false;
+    }
+
+    GM_setValue(ROUND_TRIP_STATE_KEY, state);
+    return true;
+  }
+
+  function navigateToCreditForRoundTrip() {
+    const creditUrl = new URL(CREDIT_HOME_URL);
+    creditUrl.searchParams.set(ROUND_TRIP_PARAM, location.href);
+    location.replace(creditUrl.href);
+  }
+
+  // 获取今日基础积分
+  function fetchBaseScore(getTrigger) {
+    return fetchBaseScoreViaGM().catch((e) => {
+      if (e.code === "CREDIT_AUTH_REQUIRED" && !isCreditPage()) {
+        const trigger = getTrigger();
+        const isWebKit = hasWebKitCrossSiteCookieLimit();
+        if (isWebKit && trigger !== "auto" && reserveRoundTrip(trigger)) {
+          navigateToCreditForRoundTrip();
+        }
+        if (isWebKit) {
+          const authError = new Error(
+            "未登录或无权限（请先去 credit.linux.do 同步一次积分）",
+          );
+          authError.code = "CROSS_SITE_AUTH_REQUIRED";
+          throw authError;
+        }
       }
       throw e;
     });
@@ -567,12 +640,12 @@
 
   // 解析今日真实基准：当天有效缓存 → LDC 接口。获取不到时提示用户操作，
   // 不用当前积分或历史快照构造基准；用户再次点击可立即重试。
-  async function resolveBaseScoreUncached() {
+  async function resolveBaseScoreUncached(getTrigger) {
     const cached = getCacheEntry(BASE_SCORE_KEY);
     if (cached) return cached;
 
     try {
-      const score = await fetchBaseScore();
+      const score = await fetchBaseScore(getTrigger);
       commitSyncedBaseScore(score);
       const synced = getCacheEntry(BASE_SCORE_KEY);
       if (synced) return synced;
@@ -588,14 +661,24 @@
     }
   }
 
-  // 并发去重：init（首次加载/信号软刷新/错误重试）与后台刷新可能同时解析基准，
-  // 共享同一次请求，避免重复请求 LDC，也避免失败路径之间互相竞争
+  // 并发去重时保留最明确的触发来源，后台请求不能覆盖用户触发。
   let baseScoreResolving = null;
-  function resolveBaseScore() {
+  let baseScoreResolvingTrigger = "auto";
+  const BASE_TRIGGER_PRIORITY = { auto: 0, init: 1, manual: 2 };
+  function resolveBaseScore(trigger = "auto") {
     if (!baseScoreResolving) {
-      baseScoreResolving = resolveBaseScoreUncached().finally(() => {
+      baseScoreResolvingTrigger = trigger;
+      baseScoreResolving = resolveBaseScoreUncached(
+        () => baseScoreResolvingTrigger,
+      ).finally(() => {
         baseScoreResolving = null;
+        baseScoreResolvingTrigger = "auto";
       });
+    } else if (
+      BASE_TRIGGER_PRIORITY[trigger] >
+      BASE_TRIGGER_PRIORITY[baseScoreResolvingTrigger]
+    ) {
+      baseScoreResolvingTrigger = trigger;
     }
     return baseScoreResolving;
   }
@@ -1094,7 +1177,7 @@
     // 获取积分并更新 UI
     // background=true：获取期间保留现有显示；失败后展示操作提示，避免一直
     // 把旧积分（尤其是跨天缓存）显示成最新的今日增量。
-    const doFetch = async ({ background = false } = {}) => {
+    const doFetch = async ({ background = false, trigger = "auto" } = {}) => {
       // 前台（用户主动）：仅避免重复触发，不被后台请求阻塞，保证手动刷新有反馈；
       // 后台（自动）：跨 UI 实例去重，避免重复加载 iframe
       if (background) {
@@ -1118,7 +1201,7 @@
 
         // 跨天后重新获取今日真实基准；获取不到时直接提示用户去同步。
         try {
-          const baseEntry = await resolveBaseScore();
+          const baseEntry = await resolveBaseScore(trigger);
           currentBaseScore = baseEntry.score;
         } catch (e) {
           console.error("获取基础积分失败:", e);
@@ -1185,7 +1268,7 @@
 
       if (container.classList.contains("ldc-loading")) return;
       if (container.classList.contains("ldc-error")) {
-        doFetch();
+        doFetch({ trigger: "manual" });
         return;
       }
 
@@ -1212,7 +1295,7 @@
           tapCount = 0;
           clickTimeout = null;
           if (targetRole === "score") {
-            doFetch();
+            doFetch({ trigger: "manual" });
           } else {
             toggleTooltip();
           }
@@ -1220,7 +1303,7 @@
       } else {
         if (clickTimeout) clearTimeout(clickTimeout);
         clickTimeout = setTimeout(() => {
-          doFetch();
+          doFetch({ trigger: "manual" });
           clickTimeout = null;
         }, DELAYS.CLICK_DEBOUNCE);
       }
@@ -1295,9 +1378,9 @@
   let initCounter = 0;
 
   // 初始化（可重复调用，自动清理上一次实例）
-  async function init() {
+  async function init(trigger = "init") {
     if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", init);
+      document.addEventListener("DOMContentLoaded", () => init(trigger), { once: true });
       return;
     }
 
@@ -1305,7 +1388,7 @@
 
     // 如果在 credit.linux.do 页面，仅缓存积分数据，不显示 UI
     if (isCreditPage()) {
-      initOnCreditPage();
+      initOnCreditPage(consumeRoundTripReturnUrl());
       return;
     }
 
@@ -1319,12 +1402,12 @@
     // 获取基础积分（只使用今日真实基准；失败时显示前往 LDC 获取的提示）。
     let baseScore = null;
     try {
-      const baseEntry = await resolveBaseScore();
+      const baseEntry = await resolveBaseScore(trigger);
       baseScore = baseEntry ? baseEntry.score : null;
     } catch (e) {
       console.error("获取积分失败:", e);
       if (currentInitId !== initCounter) return;
-      currentCleanup = showError(init, e);
+      currentCleanup = showError(() => init("manual"), e);
       return;
     }
 
