@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO Credit 今天积分（非官方版本）
 // @namespace    http://tampermonkey.net/
-// @version      3.18
+// @version      3.19
 // @description  显示 linux.do 今日积分变化；Safari 初始化或手动重试遇到 LDC 401 时自动往返同步，每半小时自动刷新，双击清除缓存并复位位置
 // @author       qppq54s
 // @match        https://linux.do/*
@@ -74,6 +74,7 @@
         position: fixed;
         bottom: 20px;
         right: 20px;
+        box-sizing: border-box;
         background: var(--secondary, #ffffff);
         color: var(--primary, #333333);
         padding: 8px 14px;
@@ -96,10 +97,12 @@
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3), 0 1px 4px rgba(0, 0, 0, 0.15);
       }
 
-      #linux-do-credit:hover {
-        transform: translateY(-2px) scale(1.02);
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12), 0 1px 6px rgba(0, 0, 0, 0.06);
-        border-color: var(--primary-low-mid, rgba(0, 0, 0, 0.15));
+      @media (hover: hover) {
+        #linux-do-credit:hover {
+          transform: translateY(-2px) scale(1.02);
+          box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12), 0 1px 6px rgba(0, 0, 0, 0.06);
+          border-color: var(--primary-low-mid, rgba(0, 0, 0, 0.15));
+        }
       }
 
       #linux-do-credit:active {
@@ -110,12 +113,13 @@
       #linux-do-credit.ldc-loading {
         color: var(--primary-medium, #8e8e93);
         cursor: default;
-        pointer-events: none;
       }
 
       #linux-do-credit.ldc-error {
         color: var(--primary-medium, #8e8e93);
         border-color: var(--primary-low, rgba(0, 0, 0, 0.08));
+        white-space: normal;
+        max-width: calc(100vw - 24px);
       }
 
       #linux-do-credit a {
@@ -175,6 +179,19 @@
         border-color: var(--primary, #1f2937) transparent transparent transparent;
       }
 
+      .ldc-tooltip.ldc-tooltip-below {
+        bottom: auto;
+        top: 100%;
+        margin-bottom: 0;
+        margin-top: 10px;
+      }
+
+      .ldc-tooltip.ldc-tooltip-below .ldc-tooltip-arrow {
+        top: auto;
+        bottom: 100%;
+        border-color: transparent transparent var(--primary, #1f2937) transparent;
+      }
+
       .ldc-tooltip-row {
         margin-bottom: 4px;
       }
@@ -206,6 +223,12 @@
       .ldc-toast.ldc-toast-show {
         opacity: 1;
         transform: translateY(0);
+      }
+      .ldc-toast a {
+        color: inherit;
+        font-weight: 600;
+        text-decoration: underline;
+        margin-left: 6px;
       }
       .ldc-toast-success {
         background: rgba(240, 253, 244, 0.9);
@@ -315,9 +338,19 @@
     return parseCompactNumberText(userEl.textContent);
   }
 
-  // 判断是否在排行榜页面（兼容 /leaderboard/{period} 等子路径，避免漏判后多走一次 iframe）
+  // 判断是否在排行榜页面（兼容 /leaderboard/{id} 等子路径）
   function isLeaderboardPage() {
     return location.pathname.startsWith("/leaderboard");
+  }
+
+  // 仅在总榜页才允许回退直读页面 DOM；日榜/周榜等周期榜 .user__score 不是总积分
+  function isAllTimeLeaderboardPage() {
+    if (!isLeaderboardPage()) return false;
+    const period = new URLSearchParams(location.search).get("period");
+    if (period && period !== "all") return false;
+    return !/\/leaderboard\/(?:daily|weekly|monthly|quarterly|yearly)\b/i.test(
+      location.pathname,
+    );
   }
 
   function createAuthRequiredError(code, message = "未登录或无权限") {
@@ -342,6 +375,26 @@
     return error;
   }
 
+  // 带超时的同域 fetch（兼容旧版 Safari，超时同时覆盖响应体读取）
+  async function fetchWithTimeout(
+    url,
+    options = {},
+    timeout = CREDIT_REQUEST_TIMEOUT,
+  ) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      return { status: response.status, text };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // 从响应中解析积分数据（公用逻辑）
   function parseBaseScoreFromResponse(res) {
     if (res.status === 401) {
@@ -351,23 +404,38 @@
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`请求失败: ${res.status}`);
     }
-    const orders = JSON.parse(res.responseText).data?.orders || [];
+    const orders = JSON.parse(res.responseText)?.data?.orders || [];
+    const todayKey = getTodayKey();
+    // 容忍本机相对服务端少量时钟慢偏，避免刚同步的记录被误拒
+    const maxAllowedTs = Date.now() + 60 * 1000;
+    let latestScore = null;
+    let latestTs = -Infinity;
     for (const item of orders) {
       if (
-        item.type === "community" &&
-        item.status === "success" &&
-        typeof item.created_at === "string" &&
-        new Date(item.created_at).toDateString() === getTodayKey() &&
-        Date.parse(item.created_at) <= Date.now() &&
-        typeof item.remark === "string" &&
-        item.remark.includes("社区积分")
+        item.type !== "community" ||
+        item.status !== "success" ||
+        typeof item.created_at !== "string" ||
+        typeof item.remark !== "string" ||
+        !item.remark.includes("社区积分")
       ) {
-        const score = parseScore(item.remark);
-        if (score !== null) return score;
+        continue;
+      }
+      const createdTs = Date.parse(item.created_at);
+      if (
+        !Number.isFinite(createdTs) ||
+        createdTs > maxAllowedTs ||
+        new Date(createdTs).toDateString() !== todayKey
+      ) {
+        continue;
+      }
+      const score = parseScore(item.remark);
+      if (score !== null && createdTs > latestTs) {
+        latestTs = createdTs;
+        latestScore = score;
       }
     }
     // 今日尚无成功同步记录：基准未知，稍后仍需重试。
-    return null;
+    return latestScore;
   }
 
   // 构建 API 请求体
@@ -406,7 +474,7 @@
             reject(e);
           }
         },
-        onerror: reject,
+        onerror: () => reject(new Error("LDC 请求网络异常，请重试")),
         ontimeout: () => reject(new Error("LDC 请求超时，请重试")),
         onabort: () => reject(new Error("LDC 请求已取消，请重试")),
       });
@@ -414,8 +482,8 @@
   }
 
   // 方式二：同域 fetch（仅在 credit.linux.do 页面上有效，完全绕过 ITP）
-  function fetchBaseScoreDirectly() {
-    return fetch(TRANSACTIONS_API, {
+  async function fetchBaseScoreDirectly() {
+    const { status, text } = await fetchWithTimeout(TRANSACTIONS_API, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -423,13 +491,8 @@
       },
       body: buildRequestBody(),
       credentials: "same-origin",
-    }).then(async (response) => {
-      const text = await response.text();
-      return parseBaseScoreFromResponse({
-        status: response.status,
-        responseText: text,
-      });
     });
+    return parseBaseScoreFromResponse({ status, responseText: text });
   }
 
   // 判断是否在 credit.linux.do
@@ -468,12 +531,26 @@
 
     const currentSignal = GM_getValue(SYNC_SIGNAL_KEY, null);
     let lastSignalTs = currentSignal?.ts || 0;
+    let pendingSyncRefresh = false;
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && pendingSyncRefresh) {
+        pendingSyncRefresh = false;
+        init("auto");
+      }
+    });
 
     GM_addValueChangeListener(SYNC_SIGNAL_KEY, (_name, _oldValue, newValue) => {
       if (!newValue || newValue.date !== getTodayKey()) return;
       const signalTs = newValue.ts || Date.now();
       if (signalTs <= lastSignalTs) return;
       lastSignalTs = signalTs;
+
+      // 隐藏标签页仅标记待刷新，回前台再软刷新，避免 N 个后台标签并发拉取排行榜
+      if (document.hidden) {
+        pendingSyncRefresh = true;
+        return;
+      }
 
       // 软刷新：重建悬浮窗并重新解析基准/当前分。不整页 reload，避免打断
       // 正在浏览/输入的用户；credit 页已写入新基准（必要时已清空当前分缓存）
@@ -510,21 +587,29 @@
     );
   }
 
-  // 在 credit.linux.do 页面上显示提示 toast
-  function showCreditPageToast(msg, isError) {
+  // 在 credit.linux.do 页面上显示提示 toast；带 returnUrl 时保留返回入口避免原帖历史丢失
+  function showCreditPageToast(msg, isError, returnUrl = null) {
     const toast = document.createElement("div");
     toast.className = `ldc-toast ${isError ? "ldc-toast-error" : "ldc-toast-success"}`;
-    toast.textContent = msg;
+    toast.append(msg);
+    if (returnUrl) {
+      const backLink = document.createElement("a");
+      backLink.href = returnUrl;
+      backLink.textContent = "返回原页面";
+      toast.append(backLink);
+    }
     document.body.appendChild(toast);
-    
+
     // 强制触发 reflow 以启用 transition
     toast.getBoundingClientRect();
     toast.classList.add("ldc-toast-show");
-    
-    setTimeout(() => {
-      toast.classList.remove("ldc-toast-show");
-      setTimeout(() => toast.remove(), 300);
-    }, 3000);
+
+    if (!returnUrl) {
+      setTimeout(() => {
+        toast.classList.remove("ldc-toast-show");
+        setTimeout(() => toast.remove(), 300);
+      }, 3000);
+    }
   }
 
   function consumeRoundTripReturnUrl() {
@@ -562,20 +647,27 @@
         if (score !== null) {
           GM_setValue(CURRENT_SCORE_KEY, null);
           notifyCreditSyncComplete(score);
-          if (returnUrl) location.replace(returnUrl);
+          console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
+          if (returnUrl) {
+            location.replace(returnUrl);
+            return;
+          }
+          showCreditPageToast(
+            `✅ 今日积分起点已同步 (${score})，linux.do 侧会自动更新`,
+            false,
+          );
+        } else {
+          console.log("[LDC] credit.linux.do 今日暂无积分同步记录");
+          showCreditPageToast(
+            "今日暂无积分同步记录，请等待 LDC 更新后刷新重试",
+            true,
+            returnUrl,
+          );
         }
-        console.log("[LDC] 在 credit.linux.do 上缓存了基础积分:", score);
-        const suffix = score !== null ? "，linux.do 侧会自动更新" : "";
-        showCreditPageToast(
-          score === null
-            ? "今日暂无积分同步记录，请等待 LDC 更新后刷新重试"
-            : `✅ 今日积分起点已同步 (${score})${suffix}`,
-          score === null,
-        );
       })
       .catch((e) => {
         console.warn("[LDC] credit.linux.do 上获取积分失败:", e);
-        showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true);
+        showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true, returnUrl);
       });
   }
 
@@ -666,6 +758,10 @@
   let baseScoreResolvingTrigger = "auto";
   const BASE_TRIGGER_PRIORITY = { auto: 0, init: 1, manual: 2 };
   function resolveBaseScore(trigger = "auto") {
+    // 若其他标签页/credit 页已落盘今日真实基准，立即命中，不等在途旧请求超时
+    const cached = getCacheEntry(BASE_SCORE_KEY);
+    if (cached) return Promise.resolve(cached);
+
     if (!baseScoreResolving) {
       baseScoreResolvingTrigger = trigger;
       baseScoreResolving = resolveBaseScoreUncached(
@@ -688,26 +784,24 @@
     return new Promise((resolve) => {
       const el = doc.querySelector(selector);
       if (el) return resolve(el);
+      const root = doc.body || doc.documentElement;
+      if (!root) return resolve(null);
 
       let resolved = false;
-      const observer = new MutationObserver(() => {
+      const done = (result) => {
         if (resolved) return;
-        const el = doc.querySelector(selector);
-        if (el) {
-          resolved = true;
-          observer.disconnect();
-          resolve(el);
-        }
-      });
-      observer.observe(doc.body, { childList: true, subtree: true });
+        resolved = true;
+        clearTimeout(timer);
+        observer.disconnect();
+        resolve(result);
+      };
 
-      setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          observer.disconnect();
-          resolve(null);
-        }
-      }, timeout);
+      const observer = new MutationObserver(() => {
+        const found = doc.querySelector(selector);
+        if (found) done(found);
+      });
+      const timer = setTimeout(() => done(null), timeout);
+      observer.observe(root, { childList: true, subtree: true });
     });
   }
 
@@ -715,24 +809,24 @@
   // 注意：插件路由不接受 /leaderboard.json 后缀（404），需模仿 Discourse 前端
   // 用 XHR 头请求 /leaderboard 本体，让后端的 check_xhr 走 JSON 分支
   async function fetchScoreViaJSON() {
-    const res = await fetch(LEADERBOARD_URL, {
+    const { status, text } = await fetchWithTimeout(LEADERBOARD_URL, {
       headers: {
         Accept: "application/json",
         "X-Requested-With": "XMLHttpRequest",
       },
       credentials: "same-origin",
     });
-    if (res.status === 401 || res.status === 403) {
+    if (status === 401 || status === 403) {
       throw createAuthRequiredError("LINUX_DO_AUTH_REQUIRED");
     }
-    if (res.status !== 200) {
+    if (status !== 200) {
       // 202 = 排名缓存重建中，按瞬时错误处理，由调用方回退 DOM 方式
-      throw new Error(`排行榜接口响应异常: ${res.status}`);
+      throw new Error(`排行榜接口响应异常: ${status}`);
     }
-    // 拿到 HTML（未登录重定向、Cloudflare 挑战页等）时 json() 会抛错，同样由调用方回退
-    const data = await res.json();
+    // 拿到 HTML（未登录重定向、Cloudflare 挑战页等）时 JSON.parse 会抛错，同样由调用方回退
+    const data = JSON.parse(text);
     const score = data?.personal?.user?.total_score;
-    if (typeof score !== "number") {
+    if (!Number.isFinite(score)) {
       // JSON 正常但没有本人条目：多为"未上榜"稳定态（新号/零分）。
       // 单独标记，让调用方跳过昂贵的 iframe 兜底（同一数据源，结果不会更好）
       const err = new Error("排行榜数据中没有当前用户积分（可能未上榜）");
@@ -751,6 +845,7 @@
       iframe.src = LEADERBOARD_URL;
 
       let resolved = false;
+      let loadSeq = 0;
 
       const finish = (success, value) => {
         if (resolved) return;
@@ -761,6 +856,7 @@
       };
 
       iframe.onload = async () => {
+        const seq = ++loadSeq;
         let iframeDoc;
         try {
           iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
@@ -770,7 +866,9 @@
 
         try {
           await new Promise((r) => setTimeout(r, DELAYS.IFRAME_INITIAL_WAIT));
+          if (resolved || seq !== loadSeq) return;
           const userEl = await waitForElement(iframeDoc, SELECTORS.USER_SCORE);
+          if (resolved || seq !== loadSeq) return;
           if (!userEl && isAuthRequiredPage(iframeDoc)) {
             return finish(
               false,
@@ -780,7 +878,7 @@
           const score = parseScoreFromElement(userEl);
           finish(score !== null, score ?? new Error("无法找到积分元素"));
         } catch (e) {
-          finish(false, e);
+          if (seq === loadSeq) finish(false, e);
         }
       };
 
@@ -800,30 +898,34 @@
 
     // 恢复保存的位置
     const savedPos = GM_getValue(POSITION_KEY, null);
-    if (savedPos) {
+    if (
+      savedPos &&
+      Number.isFinite(savedPos.x) &&
+      Number.isFinite(savedPos.y)
+    ) {
       container.style.right = "auto";
       container.style.bottom = "auto";
       container.style.left = savedPos.x + "px";
       container.style.top = savedPos.y + "px";
-      // 延迟约束：需在 DOM 挂载后调用（createUI 中）
-      container._constrainPosition = () => {
-        const rect = container.getBoundingClientRect();
-        const x = Math.max(
-          0,
-          Math.min(window.innerWidth - rect.width, savedPos.x),
-        );
-        const y = Math.max(
-          0,
-          Math.min(window.innerHeight - rect.height, savedPos.y),
-        );
-        if (x !== savedPos.x || y !== savedPos.y) {
-          container.style.left = x + "px";
-          container.style.top = y + "px";
-          // 同步更新保存的位置，避免下次刷新重复约束
+    }
+
+    // 约束自定义定位的容器回可视区域（挂载后及窗口缩放/旋屏时复用）
+    container._constrainPosition = (persist = false) => {
+      if (!container.isConnected || container.style.left === "") return;
+      const curX = parseFloat(container.style.left);
+      const curY = parseFloat(container.style.top);
+      if (!Number.isFinite(curX) || !Number.isFinite(curY)) return;
+      const rect = container.getBoundingClientRect();
+      const x = Math.max(0, Math.min(window.innerWidth - rect.width, curX));
+      const y = Math.max(0, Math.min(window.innerHeight - rect.height, curY));
+      if (x !== curX || y !== curY) {
+        container.style.left = x + "px";
+        container.style.top = y + "px";
+        if (persist) {
           GM_setValue(POSITION_KEY, { x, y });
         }
-      };
-    }
+      }
+    };
 
     // 拖拽状态
     let isDragging = false;
@@ -836,6 +938,7 @@
       document.removeEventListener("touchmove", onMove);
       document.removeEventListener("mouseup", onEnd);
       document.removeEventListener("touchend", onEnd);
+      document.removeEventListener("touchcancel", onEnd);
     };
 
     const onMove = (e) => {
@@ -847,6 +950,7 @@
         return;
       }
       const touch = e.touches ? e.touches[0] : e;
+      if (!touch) return;
       const dx = touch.clientX - startX;
       const dy = touch.clientY - startY;
       if (Math.abs(dx) > 5 || Math.abs(dy) > 5) hasMoved = true;
@@ -881,7 +985,10 @@
     };
 
     const onStart = (e) => {
+      if (e.type === "mousedown" && e.button !== 0) return;
+      if (e.touches && e.touches.length > 1) return;
       const touch = e.touches ? e.touches[0] : e;
+      if (!touch) return;
       isDragging = true;
       hasMoved = false;
       startX = touch.clientX;
@@ -897,18 +1004,85 @@
       document.addEventListener("touchmove", onMove, { passive: false });
       document.addEventListener("mouseup", onEnd);
       document.addEventListener("touchend", onEnd);
+      document.addEventListener("touchcancel", onEnd);
     };
 
     container.addEventListener("mousedown", onStart);
-    container.addEventListener("touchstart", onStart, { passive: false });
+    container.addEventListener("touchstart", onStart, { passive: true });
     container._hasMoved = () => hasMoved;
+    container._cleanupDrag = () => {
+      isDragging = false;
+      removeDocListeners();
+    };
 
     return container;
   }
 
-  // 检测是否为移动端
+  // 检测是否为移动端（兼容 iPadOS 13+ 桌面模式 UA）
   function isMobile() {
-    return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+    return (
+      /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+    );
+  }
+
+  function resetCacheAndReload() {
+    GM_setValue(BASE_SCORE_KEY, null);
+    GM_setValue(CURRENT_SCORE_KEY, null);
+    GM_setValue(POSITION_KEY, null);
+    GM_setValue(ROUND_TRIP_STATE_KEY, null);
+    location.reload();
+  }
+
+  // 统一绑定单击与双击清缓存（桌面端 dblclick + 单击防抖；移动端手检双击，兼容错误/加载态）
+  function bindClickAndReset(container, onSingleClick) {
+    const mobile = isMobile();
+    let clickTimeout = null;
+    let tapCount = 0;
+
+    const clearPendingClick = () => {
+      if (clickTimeout) {
+        clearTimeout(clickTimeout);
+        clickTimeout = null;
+      }
+    };
+
+    container.onclick = (e) => {
+      if (container._hasMoved()) return;
+      if (e.target.closest?.("a")) return;
+
+      const target = e.target;
+      if (mobile) {
+        tapCount++;
+        clearPendingClick();
+        if (tapCount >= 2) {
+          tapCount = 0;
+          resetCacheAndReload();
+          return;
+        }
+        clickTimeout = setTimeout(() => {
+          tapCount = 0;
+          clickTimeout = null;
+          onSingleClick(target);
+        }, DELAYS.CLICK_DEBOUNCE);
+      } else {
+        clearPendingClick();
+        clickTimeout = setTimeout(() => {
+          clickTimeout = null;
+          onSingleClick(target);
+        }, DELAYS.CLICK_DEBOUNCE);
+      }
+    };
+
+    if (!mobile) {
+      container.ondblclick = (e) => {
+        if (e.target.closest?.("a")) return;
+        clearPendingClick();
+        resetCacheAndReload();
+      };
+    }
+
+    return clearPendingClick;
   }
 
   // 创建 LDC 链接元素
@@ -934,33 +1108,35 @@
     container.title = "点击重试";
 
     if (error?.code === "BASE_SCORE_UNAVAILABLE") {
-      container.appendChild(document.createTextNode("未获取到今日积分，请前往 "));
-      container.appendChild(createLDCLink());
-      container.appendChild(document.createTextNode(" 登录并同步，完成后本页会自动更新"));
+      container.append(
+        "未获取到今日积分，请前往 ",
+        createLDCLink(),
+        " 登录并同步，完成后本页会自动更新",
+      );
     } else if (error?.code === "CROSS_SITE_AUTH_REQUIRED") {
-      container.appendChild(document.createTextNode("请先去 "));
-      container.appendChild(createLDCLink());
-      container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动更新"));
+      container.append(
+        "请先去 ",
+        createLDCLink(),
+        " 同步今日积分，完成后本页会自动更新",
+      );
     } else if (error?.code === "CREDIT_AUTH_REQUIRED") {
-      container.appendChild(
-        document.createTextNode(isMobile() ? "请先去 " : "请登录 "),
+      const mobile = isMobile();
+      container.append(
+        mobile ? "请先去 " : "请登录 ",
+        createLDCLink(),
+        mobile
+          ? " 登录并同步，完成后本页会自动更新"
+          : " 同步今日积分，完成后本页会自动更新",
       );
-      container.appendChild(createLDCLink());
-      if (isMobile()) {
-        container.appendChild(document.createTextNode(" 登录并同步，完成后本页会自动更新"));
-      } else {
-        container.appendChild(document.createTextNode(" 同步今日积分，完成后本页会自动更新"));
-      }
     } else if (error?.code === "LINUX_DO_AUTH_REQUIRED") {
-      container.appendChild(
-        document.createTextNode(isMobile() ? "请先登录 " : "请登录 "),
+      const mobile = isMobile();
+      container.append(
+        mobile ? "请先登录 " : "请登录 ",
+        createLinuxDoLink(),
+        ...(mobile ? ["，再回来刷新"] : []),
       );
-      container.appendChild(createLinuxDoLink());
-      if (isMobile()) {
-        container.appendChild(document.createTextNode("，再回来刷新"));
-      }
     } else {
-      container.appendChild(document.createTextNode("获取失败，点击重试"));
+      container.append("获取失败，点击重试");
     }
   }
 
@@ -968,43 +1144,52 @@
   function showError(onRetry, error = null) {
     const container = createContainer();
     showErrorWithLogin(container, error);
-    
-    if (onRetry) {
-      container.title = "点击重试";
-      container.onclick = (e) => {
-        if (container._hasMoved()) return;
-        if (e.target.tagName === "A") return;
-        onRetry();
-      };
-    }
-    
+
+    const ac = new AbortController();
+    const clearPendingClick = bindClickAndReset(container, () => {
+      if (!onRetry || container.classList.contains("ldc-loading")) return;
+      container.textContent = "获取中...";
+      container.className = "ldc-loading";
+      onRetry();
+    });
+
+    window.addEventListener("resize", () => container._constrainPosition?.(), {
+      passive: true,
+      signal: ac.signal,
+    });
+
     document.body.appendChild(container);
     // 挂载后约束保存的位置回可视区域，避免错误提示整个落在视口外
-    container._constrainPosition?.();
+    container._constrainPosition?.(true);
     return () => {
+      clearPendingClick();
+      ac.abort();
+      container._cleanupDrag?.();
       if (container.parentNode) container.parentNode.removeChild(container);
     };
   }
 
-  // 后台刷新进行中标志（仅后台请求使用，跨 UI 实例共享 —— 软刷新会重建实例，
-  // 旧实例未完成的请求不应与新实例的重复发起）
-  let fetchInFlight = false;
+  // 后台刷新进行中归属（存活跃实例的 AbortSignal；实例销毁后 signal.aborted 自动释放）
+  let fetchInFlightOwner = null;
 
   // 创建 UI（统一排行榜页面和普通页面；是否在排行榜页由取分时动态判断）
   function createUI(baseScore) {
+    const instanceInitId = initCounter;
     const container = createContainer();
     document.body.appendChild(container);
 
     // 挂载后约束保存的位置回可视区域（视口可能比保存时小）
-    container._constrainPosition?.();
+    container._constrainPosition?.(true);
 
     let isLoading = false;
+    let latestFetchSeq = 0;
     // 最近一次 doFetch 尝试（无论成败），供悬停校正退避，避免持续失败时反复发请求
     let lastFetchAttemptTs = 0;
+    let lastFetchAttemptDate = "";
     let currentBaseScore = baseScore;
     const mobile = isMobile();
 
-    // tooltip 状态（移动端单击切换需要跨调用复用）
+    // tooltip 状态（桌面悬停与移动端点击共用）
     const tooltipState = { el: null, arrow: null, visible: false };
 
     // 容器内容被整体替换（加载/错误态）后，清掉对已脱离 DOM 的 tooltip 的引用
@@ -1017,14 +1202,23 @@
     const showTooltip = () => {
       const { el: tooltip, arrow } = tooltipState;
       if (!tooltip) return;
+      tooltip.classList.remove("ldc-tooltip-below");
       tooltip.style.transform = "translateX(-50%) translateY(-2px)";
       arrow.style.transform = "translateX(-50%)";
       tooltip.style.opacity = "1";
       tooltipState.visible = true;
-      // 防越界（移动端容器贴边时 tooltip 可能溢出视口）
+      // 防越界（贴左右边时水平微调，贴顶边时翻到下方显示）
       requestAnimationFrame(() => {
-        const rect = tooltip.getBoundingClientRect();
+        if (tooltipState.el !== tooltip || !tooltipState.visible) return;
         const margin = 4;
+        let rect = tooltip.getBoundingClientRect();
+        let dy = -2;
+        if (rect.top < margin) {
+          tooltip.classList.add("ldc-tooltip-below");
+          dy = 2;
+          tooltip.style.transform = `translateX(-50%) translateY(${dy}px)`;
+          rect = tooltip.getBoundingClientRect();
+        }
         let xOffset = 0;
         if (rect.right > window.innerWidth - margin) {
           xOffset = -(rect.right - (window.innerWidth - margin));
@@ -1032,7 +1226,7 @@
           xOffset = margin - rect.left;
         }
         if (xOffset !== 0) {
-          tooltip.style.transform = `translateX(calc(-50% + ${xOffset}px)) translateY(-2px)`;
+          tooltip.style.transform = `translateX(calc(-50% + ${xOffset}px)) translateY(${dy}px)`;
           arrow.style.transform = `translateX(calc(-50% - ${xOffset}px))`;
         }
       });
@@ -1056,21 +1250,33 @@
       }
     };
 
-    // 统一管理本实例的 document 级 listener：cleanup 时一次 abort，
-    // 降低旧实例闭包/引用残留风险（替代手工 removeEventListener 的散点清理）
+    // 统一管理本实例的 document/window 级 listener：cleanup 时一次 abort
     const ac = new AbortController();
 
-    // 移动端：点容器外关闭 tooltip
-    const onDocTouch = (e) => {
-      if (!tooltipState.visible) return;
-      if (container.contains(e.target)) return;
-      hideTooltip();
-    };
+    window.addEventListener("resize", () => container._constrainPosition?.(), {
+      passive: true,
+      signal: ac.signal,
+    });
+
     if (mobile) {
-      document.addEventListener("touchstart", onDocTouch, {
-        passive: true,
-        signal: ac.signal,
-      });
+      // 移动端：点容器外关闭 tooltip
+      document.addEventListener(
+        "touchstart",
+        (e) => {
+          if (!tooltipState.visible || container.contains(e.target)) return;
+          hideTooltip();
+        },
+        { passive: true, signal: ac.signal },
+      );
+    } else {
+      container.onmouseenter = () => {
+        if (!tooltipState.el) return;
+        showTooltip();
+        refreshIfStale();
+      };
+      container.onmouseleave = () => {
+        hideTooltip();
+      };
     }
 
     // 更新显示
@@ -1078,9 +1284,9 @@
       const diff = currentScore - currentBaseScore;
       const sign = diff >= 0 ? "+" : "";
       const diffClass = diff >= 0 ? "ldc-positive" : "ldc-negative";
-      // 重建会销毁旧 tooltip；若移动端正打开着，稍后用新内容重新展示，避免无故消失
-      const wasTooltipVisible = mobile && tooltipState.visible;
-      
+      // 重建会销毁旧 tooltip；若当前正展示着，稍后用新内容重新展示，避免悬停/展开时消失
+      const wasTooltipVisible = tooltipState.visible;
+
       container.textContent = "";
       container.className = ""; // 清除 ldc-loading 或 ldc-error 类
       container.removeAttribute("title");
@@ -1118,25 +1324,13 @@
       tooltipState.arrow = arrow;
       tooltipState.visible = false;
 
-      if (!mobile) {
-        container.onmouseenter = () => {
-          tooltip.style.opacity = "1";
-          tooltip.style.transform = "translateX(-50%) translateY(-2px)";
-          refreshIfStale();
-        };
-        container.onmouseleave = () => {
-          tooltip.style.opacity = "0";
-          tooltip.style.transform = "translateX(-50%) translateY(0)";
-        };
-      }
-
       // 后台刷新前若 tooltip 处于打开状态，用更新后的数值重新展示
       if (wasTooltipVisible) showTooltip();
     };
 
     // 获取当前积分：优先 JSON 接口（不受站点前端资源故障影响）；
-    // 失败时回退 DOM 方式（排行榜页直接读，否则走隐藏 iframe）。
-    // "未上榜"（SCORE_UNAVAILABLE）是稳定态：只做排行榜页的零成本 DOM 兜底
+    // 失败时回退 DOM 方式（总榜页直接读，否则走隐藏 iframe）。
+    // "未上榜"（SCORE_UNAVAILABLE）是稳定态：只做总榜页的零成本 DOM 兜底
     // （防 JSON 结构变动误判），不加载昂贵的 iframe
     const fetchCurrentScore = async () => {
       let unavailable = null;
@@ -1150,7 +1344,7 @@
           console.warn("[LDC] JSON 接口获取积分失败，回退 DOM 方式:", e);
         }
       }
-      if (isLeaderboardPage()) {
+      if (isAllTimeLeaderboardPage()) {
         const userEl = await waitForElement(document, SELECTORS.USER_SCORE);
         if (!userEl) {
           // 未上榜时页面上本来就没有本人行，别再走登录启发式误判成"请登录"
@@ -1171,26 +1365,32 @@
       container.textContent = "";
       container.className = "ldc-error";
       container.title = "点击重试";
-      container.appendChild(document.createTextNode(msg + "，点击重试"));
+      container.append(msg + "，点击重试");
     };
 
     // 获取积分并更新 UI
     // background=true：获取期间保留现有显示；失败后展示操作提示，避免一直
     // 把旧积分（尤其是跨天缓存）显示成最新的今日增量。
     const doFetch = async ({ background = false, trigger = "auto" } = {}) => {
+      if (ac.signal.aborted) return;
       // 前台（用户主动）：仅避免重复触发，不被后台请求阻塞，保证手动刷新有反馈；
-      // 后台（自动）：跨 UI 实例去重，避免重复加载 iframe
+      // 后台（自动）：不与前台或活跃后台请求重复发起，避免重复加载 iframe
       if (background) {
-        if (fetchInFlight) return;
-      } else {
-        if (isLoading) return;
+        if (isLoading || (fetchInFlightOwner && !fetchInFlightOwner.aborted)) {
+          return;
+        }
+      } else if (isLoading) {
+        return;
       }
+
+      const seq = ++latestFetchSeq;
+      const isStale = () => ac.signal.aborted || seq !== latestFetchSeq;
 
       try {
         // flag 在 try 内置位，保证任意异常路径都由 finally 统一清理，
         // 不会因 try 之前抛错导致 flag 卡死
         if (background) {
-          fetchInFlight = true;
+          fetchInFlightOwner = ac.signal;
         } else {
           isLoading = true;
           resetTooltip();
@@ -1198,12 +1398,15 @@
           container.className = "ldc-loading";
         }
         lastFetchAttemptTs = Date.now();
+        lastFetchAttemptDate = getTodayKey();
 
         // 跨天后重新获取今日真实基准；获取不到时直接提示用户去同步。
         try {
           const baseEntry = await resolveBaseScore(trigger);
+          if (isStale()) return;
           currentBaseScore = baseEntry.score;
         } catch (e) {
+          if (isStale()) return;
           console.error("获取基础积分失败:", e);
           resetTooltip();
           showErrorWithLogin(container, e);
@@ -1212,6 +1415,7 @@
 
         try {
           const currentScore = await fetchCurrentScore();
+          if (isStale()) return;
           if (currentScore !== null) {
             // 请求可能跨过午夜，或期间另一个标签页同步了新基准，计算前重读。
             const latestBase = getCacheEntry(BASE_SCORE_KEY);
@@ -1227,6 +1431,7 @@
             showWarning("积分获取失败");
           }
         } catch (e) {
+          if (isStale()) return;
           console.error("获取当前积分失败:", e);
           if (isAuthError(e)) {
             resetTooltip();
@@ -1240,91 +1445,51 @@
           }
         }
       } finally {
-        if (background) fetchInFlight = false;
-        else isLoading = false;
+        if (background) {
+          if (fetchInFlightOwner === ac.signal) fetchInFlightOwner = null;
+        } else {
+          isLoading = false;
+        }
       }
     };
 
     // 查看数值（悬停/展开 tooltip）时若当前积分缓存已过期，顺手后台校正：
-    // 不再监听 SPA 导航后，靠这个保证用户注视数值时数据不至于太旧。
-    // 同时按"上次尝试时间"退避：持续失败（缓存一直刷不新）时，悬停不会
-    // 每次都发请求，更不会反复拉起 iframe 兜底
+    // 同天按"上次尝试时间"退避防重试风暴，跨天后立即触发校正。
     const refreshIfStale = () => {
-      if (Date.now() - lastFetchAttemptTs < CURRENT_SCORE_TTL) return;
+      const today = getTodayKey();
+      if (
+        lastFetchAttemptDate === today &&
+        Date.now() - lastFetchAttemptTs < CURRENT_SCORE_TTL
+      ) {
+        return;
+      }
       const cur = getCacheEntry(CURRENT_SCORE_KEY);
-      if (!cur || Date.now() - (cur.ts || 0) > CURRENT_SCORE_TTL) {
+      if (
+        !cur ||
+        Date.now() - (cur.ts || 0) > CURRENT_SCORE_TTL ||
+        !getCacheEntry(BASE_SCORE_KEY)
+      ) {
         doFetch({ background: true });
       }
     };
 
-    let clickTimeout = null;
-    let tapCount = 0;
-
-    // 点击：桌面端刷新；移动端按区域分别响应（排除拖拽）
-    // 移动端手动检测双击（移动浏览器不触发 dblclick 事件）
-    container.onclick = (e) => {
-      if (container._hasMoved()) return;
-      if (e.target.tagName === "A") return;
-
+    // 点击：桌面端刷新；移动端按区域分别响应；双击统一清缓存并复位
+    const clearPendingClick = bindClickAndReset(container, (target) => {
       if (container.classList.contains("ldc-loading")) return;
       if (container.classList.contains("ldc-error")) {
         doFetch({ trigger: "manual" });
         return;
       }
-
-      if (mobile) {
-        tapCount++;
-        if (clickTimeout) clearTimeout(clickTimeout);
-
-        if (tapCount >= 2) {
-          // 双击 —— 清理缓存。先清掉 pending timer，避免 reload 在途时旧 timer fire 触发多余动作
-          if (clickTimeout) {
-            clearTimeout(clickTimeout);
-            clickTimeout = null;
-          }
-          tapCount = 0;
-          GM_setValue(BASE_SCORE_KEY, null);
-          GM_setValue(CURRENT_SCORE_KEY, null);
-          GM_setValue(POSITION_KEY, null);
-          location.reload();
-          return;
-        }
-
-        const targetRole = e.target.dataset?.role;
-        clickTimeout = setTimeout(() => {
-          tapCount = 0;
-          clickTimeout = null;
-          if (targetRole === "score") {
-            doFetch({ trigger: "manual" });
-          } else {
-            toggleTooltip();
-          }
-        }, DELAYS.CLICK_DEBOUNCE);
+      if (mobile && target.dataset?.role !== "score") {
+        toggleTooltip();
       } else {
-        if (clickTimeout) clearTimeout(clickTimeout);
-        clickTimeout = setTimeout(() => {
-          doFetch({ trigger: "manual" });
-          clickTimeout = null;
-        }, DELAYS.CLICK_DEBOUNCE);
+        doFetch({ trigger: "manual" });
       }
-    };
-
-    // 双击清理缓存（桌面端）
-    container.ondblclick = () => {
-      if (clickTimeout) clearTimeout(clickTimeout);
-      GM_setValue(BASE_SCORE_KEY, null);
-      GM_setValue(CURRENT_SCORE_KEY, null);
-      GM_setValue(POSITION_KEY, null);
-      location.reload();
-    };
+    });
 
     // 初始显示：有缓存先展示，再按需在后台静默校正（stale-while-revalidate）
     const cachedCurrent = getCacheEntry(CURRENT_SCORE_KEY);
-    if (
-      !cachedCurrent ||
-      typeof cachedCurrent.score !== "number" ||
-      currentBaseScore === null
-    ) {
+    if (!cachedCurrent || currentBaseScore === null) {
       // 无缓存或无基准：前台获取（显示“获取中...”）
       doFetch();
     } else {
@@ -1352,7 +1517,7 @@
     document.addEventListener(
       "visibilitychange",
       () => {
-        if (document.hidden) return;
+        if (document.hidden || instanceInitId !== initCounter) return;
         if (missedRefreshWhileHidden) {
           missedRefreshWhileHidden = false;
           doFetch({ background: true });
@@ -1365,10 +1530,11 @@
     );
 
     return () => {
-      if (clickTimeout) clearTimeout(clickTimeout);
+      clearPendingClick();
       clearInterval(intervalId);
-      // 一次 abort 即移除所有经由 ac.signal 注册的 document 级 listener
+      // 一次 abort 即移除所有经由 ac.signal 注册的 document/window 级 listener
       ac.abort();
+      container._cleanupDrag?.();
       if (container.parentNode) container.parentNode.removeChild(container);
     };
   }
@@ -1376,11 +1542,22 @@
   // 当前实例的清理函数
   let currentCleanup = null;
   let initCounter = 0;
+  let domReadyPending = false;
 
   // 初始化（可重复调用，自动清理上一次实例）
   async function init(trigger = "init") {
     if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => init(trigger), { once: true });
+      if (!domReadyPending) {
+        domReadyPending = true;
+        document.addEventListener(
+          "DOMContentLoaded",
+          () => {
+            domReadyPending = false;
+            init(trigger);
+          },
+          { once: true },
+        );
+      }
       return;
     }
 
@@ -1394,12 +1571,8 @@
 
     const currentInitId = ++initCounter;
 
-    if (currentCleanup) {
-      currentCleanup();
-      currentCleanup = null;
-    }
-
     // 获取基础积分（只使用今日真实基准；失败时显示前往 LDC 获取的提示）。
+    // 待结果就绪后再替换旧容器，避免重试或软刷新期间悬浮窗短暂消失。
     let baseScore = null;
     try {
       const baseEntry = await resolveBaseScore(trigger);
@@ -1407,11 +1580,13 @@
     } catch (e) {
       console.error("获取积分失败:", e);
       if (currentInitId !== initCounter) return;
+      if (currentCleanup) currentCleanup();
       currentCleanup = showError(() => init("manual"), e);
       return;
     }
 
     if (currentInitId !== initCounter) return;
+    if (currentCleanup) currentCleanup();
     currentCleanup = createUI(baseScore);
   }
 
