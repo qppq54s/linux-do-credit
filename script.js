@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         LINUX DO Credit 今天积分（非官方版本）
+// @name         LINUX DO 今日积分
 // @namespace    http://tampermonkey.net/
-// @version      3.20
-// @description  显示 linux.do 今日积分变化；Safari 初始化或手动重试遇到 LDC 401 时自动往返同步，每半小时自动刷新，双击软清除缓存并复位位置
+// @version      3.21
+// @description  显示 linux.do 今日积分变化；支持 LDC 登录后自动同步基准，Safari 401 自动往返，每半小时自动刷新，双击软清除缓存并复位位置
 // @author       qppq54s
 // @match        https://linux.do/*
 // @match        https://credit.linux.do/*
@@ -38,6 +38,7 @@
   const POSITION_KEY = "linux_do_credit_position";
   const SYNC_SIGNAL_KEY = "linux_do_credit_sync_signal";
   const ROUND_TRIP_STATE_KEY = "linux_do_credit_round_trip_state";
+  const ROUND_TRIP_RETURN_STORAGE_KEY = "linux_do_credit_round_trip_return";
   const ROUND_TRIP_PARAM = "ldc_return";
 
   const PAGE_SIZE = 20;
@@ -49,6 +50,11 @@
   const ROUND_TRIP_INIT_COOLDOWN = 10 * 60 * 1000;
   const ROUND_TRIP_MANUAL_COOLDOWN = 30 * 1000;
   const ROUND_TRIP_FALLBACK_TIMEOUT = 5000;
+  const ROUND_TRIP_RETURN_TTL = 5 * 60 * 1000;
+  const CREDIT_SYNC_OBSERVER_DEBOUNCE = 250;
+  const CREDIT_SYNC_FOCUS_COOLDOWN = 3000;
+  const CREDIT_SYNC_MAX_FOCUS_RETRIES = 3;
+  const CREDIT_SYNC_POST_AUTH_RETRY_DELAYS = [1000, 2500];
   const CURRENT_SCORE_TTL = 2 * 60 * 1000;
   const LEADERBOARD_202_RETRY_DELAY = 1500;
   const DRAG_THRESHOLD = 5;
@@ -533,6 +539,29 @@
       doc.querySelector('a[href*="/login"]') ||
       doc.querySelector('a[href*="/session"]')
     );
+  }
+
+  // credit.linux.do 专用的登录/OAuth 回调过渡态判断，避免回调换会话期间抢跑 401
+  function isCreditAuthTransitionPage(doc = document) {
+    if (!doc) return false;
+    if (isAuthRequiredPage(doc)) return true;
+
+    try {
+      const loc = doc.location || location;
+      const pathname = loc.pathname || "";
+      if (/\/callback\b/i.test(pathname)) {
+        return true;
+      }
+      const params = new URLSearchParams(loc.search || "");
+      if (
+        params.has("code") &&
+        (params.has("state") || /oauth|auth|login|callback/i.test(pathname))
+      ) {
+        return true;
+      }
+    } catch (e) {}
+
+    return false;
   }
 
   function isHtmlDocument() {
@@ -1149,6 +1178,9 @@
       const backLink = document.createElement("a");
       backLink.href = returnUrl;
       backLink.textContent = "返回原页面";
+      backLink.addEventListener("click", () => {
+        clearPendingRoundTripReturnUrl();
+      });
       body.append(backLink);
     }
     toast.appendChild(body);
@@ -1177,17 +1209,10 @@
     }
   }
 
-  function consumeRoundTripReturnUrl() {
-    const pageUrl = new URL(location.href);
-    if (!pageUrl.searchParams.has(ROUND_TRIP_PARAM)) return null;
-
-    const returnValues = pageUrl.searchParams.getAll(ROUND_TRIP_PARAM);
-    pageUrl.searchParams.delete(ROUND_TRIP_PARAM);
-    history.replaceState(history.state, "", pageUrl.href);
-
-    if (returnValues.length !== 1) return null;
+  function parseValidRoundTripReturnUrl(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return null;
     try {
-      const returnUrl = new URL(returnValues[0]);
+      const returnUrl = new URL(rawUrl);
       if (
         returnUrl.protocol !== "https:" ||
         returnUrl.hostname !== "linux.do" ||
@@ -1203,43 +1228,366 @@
     }
   }
 
-  function initOnCreditPage(returnUrl = null) {
-    // 登录页不主动发请求也不弹报错 Toast；若是从自动往返过来则给出温和提示和返回入口
-    if (isAuthRequiredPage(document)) {
-      if (returnUrl) {
-        showCreditPageToast("请先登录 LDC 完成今日积分同步", true, returnUrl);
-      }
-      return;
-    }
+  let inMemoryRoundTripReturn = null;
 
-    fetchBaseScoreDirectly()
-      .then((result) => {
-        if (result !== null && result.date === getTodayKey()) {
-          commitSyncedBaseScore(result);
-          GM_setValue(CURRENT_SCORE_KEY, null);
-          notifyCreditSyncComplete(result.score, result.date);
-          log.info("在 credit.linux.do 上缓存了基础积分:", result.score);
-          if (returnUrl) {
-            location.replace(returnUrl);
+  function savePendingRoundTripReturnUrl(returnUrl) {
+    const valid = parseValidRoundTripReturnUrl(returnUrl);
+    if (!valid) return;
+    const entry = { url: valid, ts: Date.now() };
+    inMemoryRoundTripReturn = entry;
+    try {
+      sessionStorage.setItem(
+        ROUND_TRIP_RETURN_STORAGE_KEY,
+        JSON.stringify(entry),
+      );
+    } catch (e) {}
+  }
+
+  function clearPendingRoundTripReturnUrl() {
+    inMemoryRoundTripReturn = null;
+    try {
+      sessionStorage.removeItem(ROUND_TRIP_RETURN_STORAGE_KEY);
+    } catch (e) {}
+  }
+
+  function loadPendingRoundTripReturnUrl() {
+    let entry = null;
+    try {
+      const raw = sessionStorage.getItem(ROUND_TRIP_RETURN_STORAGE_KEY);
+      if (raw) {
+        entry = JSON.parse(raw);
+      }
+    } catch (e) {}
+    if (!entry) {
+      entry = inMemoryRoundTripReturn;
+    }
+    if (!entry) return null;
+    if (
+      !Number.isFinite(entry.ts) ||
+      Date.now() - entry.ts > ROUND_TRIP_RETURN_TTL
+    ) {
+      clearPendingRoundTripReturnUrl();
+      return null;
+    }
+    const valid = parseValidRoundTripReturnUrl(entry.url);
+    if (!valid) {
+      clearPendingRoundTripReturnUrl();
+      return null;
+    }
+    return valid;
+  }
+
+  function consumeRoundTripReturnUrl() {
+    const pageUrl = new URL(location.href);
+    if (pageUrl.searchParams.has(ROUND_TRIP_PARAM)) {
+      const returnValues = pageUrl.searchParams.getAll(ROUND_TRIP_PARAM);
+      pageUrl.searchParams.delete(ROUND_TRIP_PARAM);
+      history.replaceState(history.state, "", pageUrl.href);
+
+      if (returnValues.length !== 1) return null;
+      const valid = parseValidRoundTripReturnUrl(returnValues[0]);
+      if (valid) {
+        // 暂存到当前标签的 sessionStorage，避免 OAuth 跨域登录后丢失返回地址
+        savePendingRoundTripReturnUrl(valid);
+      }
+      return valid;
+    }
+    return loadPendingRoundTripReturnUrl();
+  }
+
+  // credit.linux.do 事件驱动同步控制器：支持登录/OAuth SPA 跳转后自动同步并在完成后销毁监听
+  function createCreditPageSyncController(initialReturnUrl = null) {
+    if (initialReturnUrl && !loadPendingRoundTripReturnUrl()) {
+      savePendingRoundTripReturnUrl(initialReturnUrl);
+    }
+    let completed = false;
+    let inFlight = false;
+    let waitingForAuth = false;
+    let sawAuthTransition = false;
+    let watching = false;
+    let lastHref = location.href;
+    let lastAuthState = isCreditAuthTransitionPage(document);
+    let lastAttemptTs = 0;
+    let focusRetryCountForHref = 0;
+    let observer = null;
+    let observerDebounceTimer = null;
+    let postAuthRetryTimer = null;
+    let watchAc = null;
+
+    const clearObserverDebounce = () => {
+      if (observerDebounceTimer !== null) {
+        clearTimeout(observerDebounceTimer);
+        observerDebounceTimer = null;
+      }
+    };
+
+    const clearPostAuthRetry = () => {
+      if (postAuthRetryTimer !== null) {
+        clearTimeout(postAuthRetryTimer);
+        postAuthRetryTimer = null;
+      }
+    };
+
+    const stopWatching = () => {
+      watching = false;
+      clearObserverDebounce();
+      clearPostAuthRetry();
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      if (watchAc) {
+        watchAc.abort();
+        watchAc = null;
+      }
+    };
+
+    const getEffectiveReturnUrl = () => loadPendingRoundTripReturnUrl();
+
+    const consumeEffectiveReturnUrl = () => {
+      const url = getEffectiveReturnUrl();
+      clearPendingRoundTripReturnUrl();
+      return url;
+    };
+
+    const schedulePostAuthRetry = (retryIndex) => {
+      if (
+        completed ||
+        retryIndex >= CREDIT_SYNC_POST_AUTH_RETRY_DELAYS.length
+      ) {
+        sawAuthTransition = false;
+        return;
+      }
+      clearPostAuthRetry();
+      const delayMs = CREDIT_SYNC_POST_AUTH_RETRY_DELAYS[retryIndex];
+      postAuthRetryTimer = setTimeout(() => {
+        postAuthRetryTimer = null;
+        if (completed || inFlight) return;
+        if (isCreditAuthTransitionPage(document)) {
+          lastAuthState = true;
+          sawAuthTransition = true;
+          return;
+        }
+        runSync({
+          manual: false,
+          postAuthRetryIndex: retryIndex + 1,
+        });
+      }, delayMs);
+    };
+
+    const evaluateStateTransition = () => {
+      if (completed) {
+        stopWatching();
+        return;
+      }
+
+      const currentHref = location.href;
+      const currentAuthState = isCreditAuthTransitionPage(document);
+      const hrefChanged = currentHref !== lastHref;
+      const exitedAuthState = lastAuthState && !currentAuthState;
+
+      if (currentAuthState) {
+        sawAuthTransition = true;
+      }
+
+      if (hrefChanged || currentAuthState !== lastAuthState) {
+        lastHref = currentHref;
+        lastAuthState = currentAuthState;
+        focusRetryCountForHref = 0;
+      }
+
+      if (currentAuthState) {
+        clearPostAuthRetry();
+        waitingForAuth = true;
+        return;
+      }
+
+      if (!inFlight && (hrefChanged || exitedAuthState)) {
+        const shouldRetryAfterAuth = exitedAuthState || sawAuthTransition;
+        runSync({
+          manual: false,
+          postAuthRetryIndex: shouldRetryAfterAuth ? 0 : -1,
+        });
+      }
+    };
+
+    const scheduleEvaluate = () => {
+      if (completed || !watching) return;
+      clearObserverDebounce();
+      observerDebounceTimer = setTimeout(() => {
+        observerDebounceTimer = null;
+        evaluateStateTransition();
+      }, CREDIT_SYNC_OBSERVER_DEBOUNCE);
+    };
+
+    const onReturnToForeground = () => {
+      if (completed || !watching || document.hidden || inFlight) return;
+
+      const hadStateChange =
+        location.href !== lastHref ||
+        isCreditAuthTransitionPage(document) !== lastAuthState;
+      if (hadStateChange) {
+        evaluateStateTransition();
+        return;
+      }
+
+      if (!waitingForAuth || isCreditAuthTransitionPage(document)) return;
+      if (Date.now() - lastAttemptTs < CREDIT_SYNC_FOCUS_COOLDOWN) return;
+      if (focusRetryCountForHref >= CREDIT_SYNC_MAX_FOCUS_RETRIES) return;
+
+      focusRetryCountForHref++;
+      runSync({ manual: false, postAuthRetryIndex: -1 });
+    };
+
+    const startWatching = () => {
+      if (completed || watching) return;
+      watching = true;
+      watchAc = new AbortController();
+      const { signal } = watchAc;
+
+      window.addEventListener("popstate", scheduleEvaluate, { signal });
+      window.addEventListener("hashchange", scheduleEvaluate, { signal });
+      document.addEventListener("visibilitychange", onReturnToForeground, {
+        signal,
+      });
+      window.addEventListener("focus", onReturnToForeground, { signal });
+
+      const root = document.body || document.documentElement;
+      if (root) {
+        observer = new MutationObserver(scheduleEvaluate);
+        observer.observe(root, { childList: true, subtree: true });
+      }
+    };
+
+    const runSync = ({ manual = false, postAuthRetryIndex = -1 } = {}) => {
+      if (inFlight) return;
+      if (manual) {
+        clearPostAuthRetry();
+      }
+
+      inFlight = true;
+      lastAttemptTs = Date.now();
+      const requestHref = location.href;
+
+      fetchBaseScoreDirectly()
+        .then((result) => {
+          inFlight = false;
+          completed = true;
+          waitingForAuth = false;
+          stopWatching();
+
+          const activeReturnUrl = manual ? null : consumeEffectiveReturnUrl();
+
+          if (result !== null && result.date === getTodayKey()) {
+            commitSyncedBaseScore(result);
+            GM_setValue(CURRENT_SCORE_KEY, null);
+            notifyCreditSyncComplete(result.score, result.date);
+            log.info("在 credit.linux.do 上缓存了基础积分:", result.score);
+            if (activeReturnUrl) {
+              location.replace(activeReturnUrl);
+              return;
+            }
+            showCreditPageToast(
+              `✅ 今日积分起点已同步 (${result.score})，linux.do 侧会自动更新`,
+              false,
+            );
+          } else {
+            log.info("credit.linux.do 今日暂无积分同步记录");
+            showCreditPageToast(
+              "今日暂无积分同步记录，请等待 LDC 更新后刷新重试",
+              true,
+              activeReturnUrl,
+            );
+          }
+        })
+        .catch((e) => {
+          inFlight = false;
+          log.warn("credit.linux.do 上获取积分失败:", e);
+
+          if (e?.code === "CREDIT_AUTH_REQUIRED") {
+            const currentHref = location.href;
+            const currentAuthState = isCreditAuthTransitionPage(document);
+            completed = false;
+            waitingForAuth = true;
+            if (currentAuthState) {
+              sawAuthTransition = true;
+            }
+
+            // 请求在途期间页面已切换到新的非登录地址（例如回调刚完成），立即补拉一次
+            if (!manual && currentHref !== requestHref && !currentAuthState) {
+              lastHref = currentHref;
+              lastAuthState = false;
+              focusRetryCountForHref = 0;
+              startWatching();
+              runSync({
+                manual: false,
+                postAuthRetryIndex: sawAuthTransition ? 0 : -1,
+              });
+              return;
+            }
+
+            lastHref = currentHref;
+            lastAuthState = currentAuthState;
+            startWatching();
+
+            if (manual) {
+              showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true);
+              return;
+            }
+
+            const hasMoreRetries =
+              postAuthRetryIndex >= 0 &&
+              postAuthRetryIndex < CREDIT_SYNC_POST_AUTH_RETRY_DELAYS.length &&
+              !currentAuthState;
+
+            if (hasMoreRetries) {
+              schedulePostAuthRetry(postAuthRetryIndex);
+              return;
+            }
+            if (postAuthRetryIndex >= CREDIT_SYNC_POST_AUTH_RETRY_DELAYS.length) {
+              sawAuthTransition = false;
+            }
+
+            const pendingReturn = getEffectiveReturnUrl();
+            if (pendingReturn) {
+              showCreditPageToast(
+                "请先登录 LDC 完成今日积分同步",
+                true,
+                pendingReturn,
+              );
+            }
             return;
           }
+
           showCreditPageToast(
-            `✅ 今日积分起点已同步 (${result.score})，linux.do 侧会自动更新`,
-            false,
-          );
-        } else {
-          log.info("credit.linux.do 今日暂无积分同步记录");
-          showCreditPageToast(
-            "今日暂无积分同步记录，请等待 LDC 更新后刷新重试",
+            "❌ 同步失败，请稍后刷新或通过脚本菜单重试",
             true,
-            returnUrl,
+            manual ? null : getEffectiveReturnUrl(),
           );
-        }
-      })
-      .catch((e) => {
-        log.warn("credit.linux.do 上获取积分失败:", e);
-        showCreditPageToast("❌ 同步失败，请确认已经登录后再试", true, returnUrl);
-      });
+        });
+    };
+
+    // 登录/回调过渡页不主动抢跑也不弹报错 Toast；若来自自动往返则给出温和提示和返回入口
+    if (lastAuthState) {
+      waitingForAuth = true;
+      sawAuthTransition = true;
+      startWatching();
+      const pendingReturn = getEffectiveReturnUrl();
+      if (pendingReturn) {
+        showCreditPageToast(
+          "请先登录 LDC 完成今日积分同步",
+          true,
+          pendingReturn,
+        );
+      }
+    } else {
+      runSync({ manual: false, postAuthRetryIndex: -1 });
+    }
+
+    return {
+      syncManual: () => runSync({ manual: true, postAuthRetryIndex: -1 }),
+      destroy: stopWatching,
+    };
   }
 
   // ============================================================================
@@ -1706,6 +2054,7 @@
     let lastFetchAttemptDate = "";
     let missedRefreshWhileHidden = false;
     let pendingSyncRefresh = false;
+    let pendingLdcReturnCheck = false;
     let redirectFallbackTimer = null;
 
     const clearRedirectFallback = () => {
@@ -1753,6 +2102,7 @@
 
     const renderReady = (score, baseScore, updatedTs = Date.now(), staleError = false) => {
       clearRedirectFallback();
+      pendingLdcReturnCheck = false;
       const prevMode = mode;
       mode = "ready";
       currentScore = score;
@@ -1972,6 +2322,7 @@
       lastFetchAttemptDate = "";
       missedRefreshWhileHidden = false;
       pendingSyncRefresh = false;
+      pendingLdcReturnCheck = false;
       draggable.resetPosition();
       doFetch({ background: false, trigger: "manual", force: true });
     };
@@ -1982,6 +2333,7 @@
         return;
       }
       pendingSyncRefresh = false;
+      pendingLdcReturnCheck = false;
       lastFetchAttemptTs = 0;
       lastFetchAttemptDate = "";
       // 若其他标签已同时拿到最新当前分则先展示，再按需后台刷新
@@ -2024,6 +2376,22 @@
         signal: ac.signal,
       });
     }
+
+    // 点击错误态中的 LDC 链接时做轻量标记，回到前台若仍未收到同步信号可补查一次
+    const onContainerLinkAction = (e) => {
+      if (e.type === "auxclick" && e.button !== 1) return;
+      if (draggable.hasMoved()) return;
+      const link = e.target.closest?.("a");
+      if (link && link.href.startsWith(CREDIT_HOME_URL)) {
+        pendingLdcReturnCheck = true;
+      }
+    };
+    container.addEventListener("click", onContainerLinkAction, {
+      signal: ac.signal,
+    });
+    container.addEventListener("auxclick", onContainerLinkAction, {
+      signal: ac.signal,
+    });
 
     const unbindClick = bindClickAndReset(
       container,
@@ -2069,9 +2437,11 @@
         const cachedBase = getCacheEntry(BASE_SCORE_KEY, today);
         const cachedCurrent = getCacheEntry(CURRENT_SCORE_KEY, today);
 
-        // 错误态回到前台兜底：即便 GM_addValueChangeListener 不可用，发现新基准也能自动恢复
+        // 错误态回到前台兜底：即便 GM_addValueChangeListener 不可用，发现新基准也能自动恢复；
+        // 若用户刚通过悬浮窗 LDC 链接跳出并切回，也以 trigger:"auto" 补查一次（不触发 Safari 自动跳转）
         if (mode === "error") {
           if (cachedBase) {
+            pendingLdcReturnCheck = false;
             if (
               cachedCurrent &&
               Date.now() - (cachedCurrent.ts || 0) <= CURRENT_SCORE_TTL
@@ -2085,6 +2455,9 @@
             } else {
               doFetch({ background: false, trigger: "auto" });
             }
+          } else if (pendingLdcReturnCheck) {
+            pendingLdcReturnCheck = false;
+            doFetch({ background: false, trigger: "auto" });
           }
           return;
         }
@@ -2145,6 +2518,7 @@
   // ============================================================================
 
   let widgetController = null;
+  let creditSyncController = null;
 
   function registerCreditSyncListener() {
     if (typeof GM_addValueChangeListener !== "function") return;
@@ -2167,7 +2541,7 @@
 
     if (isCreditPage()) {
       GM_registerMenuCommand("立即同步今日积分基准", () => {
-        initOnCreditPage(null);
+        creditSyncController?.syncManual();
       });
     } else {
       GM_registerMenuCommand("立即刷新今日积分", () => {
@@ -2193,7 +2567,9 @@
     registerMenuCommands();
 
     if (isCreditPage()) {
-      initOnCreditPage(consumeRoundTripReturnUrl());
+      creditSyncController = createCreditPageSyncController(
+        consumeRoundTripReturnUrl(),
+      );
       return;
     }
 
